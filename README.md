@@ -25,7 +25,7 @@
 
 |路径|说明|
 |-|-|
-|**`ip-float.exe`**|★ 成品（当前 **v3.4.0**，约 1 MB）。单文件、双击即开、零运行时依赖。**不进 git**，分发走 [Releases](https://github.com/jiqinghuang/ip-float/releases/latest)|
+|**`ip-float.exe`**|★ 成品（当前 **v3.5.0**，约 1 MB）。单文件、双击即开、零运行时依赖。**不进 git**，分发走 [Releases](https://github.com/jiqinghuang/ip-float/releases/latest)|
 |`src/`|C++ 源码（按职责拆分）+ 图标 + `build.ps1` / `sign.ps1`|
 |`tests/`|纯逻辑单测（`build.ps1 -Test`）|
 |`LICENSE`|MIT|
@@ -184,7 +184,7 @@ pwsh -File src\build.ps1 -Sign            # 编译 + 签名
   `src/app.manifest` 的 `assemblyIdentity` 里还有两份字面版本号。`build.ps1` 编译前会检查三处一致。
   exe 带 manifest（PerMonitorV2、asInvoker、longPathAware）。
 * 构建开了 `-Wall -Wextra`，**应当零警告**；发布/CI 建议加 `-Werror`。
-* 发版：改好三处版本号后打 tag 并 push（例如 `git tag v3.4.0 && git push origin v3.4.0`），
+* 发版：改好三处版本号后打 tag 并 push（例如 `git tag v3.5.0 && git push origin v3.5.0`），
   GitHub Actions 会校验 tag 与 `version.h` 一致、构建、跑五套单测，并把 exe + SHA256SUMS.txt 上传到对应的 Release。
   tag 和版本不一致会直接失败，不会发出“版本号对不上”的包。
 
