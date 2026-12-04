@@ -128,7 +128,17 @@ bool HttpGetIpEcho(const std::wstring& url, std::string& body, std::wstring& err
     if (HttpGet(url, body, err, timeoutMs, /*direct=*/true, /*lenientTls=*/false))
         return true;
     if (!IsTlsCertErrorText(err)) return false;
-    if (!HttpGet(url, body, err, timeoutMs, /*direct=*/true, /*lenientTls=*/true))
+
+    // 降级重试只能用**剩余**预算：两次都按 timeoutMs 给的话，
+    // 一次证书错误就能把 2.5s 的探测拖成 5s，还会把 v6 的 TCP 连通兜底挤掉
+    // （预算吃光 → remaining() 为 0 → 兜底不跑 → v6 被写成「不可达」）。
+    const ULONGLONG t0 = GetTickCount64();
+    const ULONGLONG total = (ULONGLONG)(timeoutMs > 0 ? timeoutMs : 8000);
+    const ULONGLONG used = GetTickCount64() - t0;
+    if (used >= total) return false;   // 预算已用完：err 保留第一次的原因
+    const int left = (int)(total - used);
+
+    if (!HttpGet(url, body, err, left, /*direct=*/true, /*lenientTls=*/true))
         return false;
     tlsLenient = true;
     return true;
@@ -487,7 +497,10 @@ void FillProbeInput(const IpInfo& base, const std::wstring& fetchErr, ProbeInput
 
     // 主数据源走的是系统代理 / TUN；直连回显（icanhazip）绕过系统代理。
     // 两条路的出口可能不同，诊断里必须能区分。
-    const bool proxyPath = out.facts.proxyEnabled || out.facts.pacConfigured;
+    // WPAD（自动检测）也算：开了它就可能走代理，多探一次直连是安全的 ——
+    // 两条路一致就是 Ok，不一致才有话说。
+    const bool proxyPath = out.facts.proxyEnabled || out.facts.pacConfigured ||
+                           out.facts.wpadEnabled;
 
     const IpKind baseKind = ClassifyIp(base.ip);
     if (baseKind == IpKind::V4) {
@@ -710,12 +723,14 @@ bool RunDiag(const DiagRequest& req, std::wstring& err, int& exitCode)
     j += L"  \"redacted\": " + std::wstring(redact ? L"true" : L"false") + L",\n";
     j += L"  \"factsOk\": " + std::wstring(factsOk ? L"true" : L"false") + L",\n";
     j += L"  \"inconclusive\": " + std::wstring(d.inconclusive ? L"true" : L"false") + L",\n";
-    j += L"  \"exitV4\": \"" + JsonEsc(redact ? std::wstring(L"<IPv4>") : in.v4.ip) + L"\",\n";
+    j += L"  \"exitV4\": \"" +
+         JsonEsc((redact && !in.v4.ip.empty()) ? std::wstring(L"<IPv4>") : in.v4.ip) + L"\",\n";
     j += L"  \"v4DirectChecked\": " + std::wstring(in.v4DirectChecked ? L"true" : L"false") + L",\n";
     j += L"  \"exitV4Direct\": \"" +
          JsonEsc((redact && !in.v4Direct.ip.empty()) ? std::wstring(L"<IPv4_DIRECT>")
                                                     : in.v4Direct.ip) + L"\",\n";
-    j += L"  \"exitV6\": \"" + JsonEsc(redact ? std::wstring(L"<IPv6>") : in.v6.ip) + L"\",\n";
+    j += L"  \"exitV6\": \"" +
+         JsonEsc((redact && !in.v6.ip.empty()) ? std::wstring(L"<IPv6>") : in.v6.ip) + L"\",\n";
     j += L"  \"v4TlsLenient\": " + std::wstring(in.v4.tlsLenient ? L"true" : L"false") + L",\n";
     j += L"  \"v6TlsLenient\": " + std::wstring(in.v6.tlsLenient ? L"true" : L"false") + L",\n";
     j += L"  \"tunV4\": " + std::wstring(facts.tunDefaultV4 ? L"true" : L"false") + L",\n";

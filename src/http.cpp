@@ -16,6 +16,7 @@ namespace {
 
 const DWORD kTimeoutMs = 8000;
 const size_t kMaxBody = 1u << 20;   // 1 MiB 上限，防跑飞
+const int kMaxRedirects = 3;        // 3xx 最多跟 3 跳
 
 // 只负责关句柄，避免早期 return 漏 CloseHandle
 struct WinHttpHandle {
@@ -86,6 +87,12 @@ std::wstring HttpStatusText(DWORD status)
     case 503: return L"503：数据源暂时不可用，稍后自动重试";
     default: break;
     }
+    // 3xx 正常会被跟随；走到这里说明没有 Location 头，或者已经超过跳数上限
+    if (status >= 300 && status < 400) {
+        wchar_t buf[96] = {};
+        swprintf(buf, 96, L"%u：重定向（没有 Location 头，无法跟随）", (unsigned)status);
+        return buf;
+    }
     wchar_t buf[64] = {};
     swprintf(buf, 64, L"HTTP %u", (unsigned)status);
     return buf;
@@ -96,26 +103,29 @@ std::wstring CodeText(const wchar_t* what, DWORD code)
     return std::wstring(what) + L" " + WinHttpErrorText(code);
 }
 
-} // namespace
-
-bool IsTlsCertErrorText(const std::wstring& err)
+bool StartsWithNoCase(const std::wstring& s, const wchar_t* prefix)
 {
-    // 这些码都是「证书本身不可信/不匹配」，lenient 标志能救回来；
-    // 12185（客户端证书缺私钥）不属于其中，降级也没用。
-    static const wchar_t* kCodes[] = {
-        L"12037", L"12038", L"12045", L"12057",
-        L"12169", L"12170", L"12175", L"12179",
-    };
-    for (const wchar_t* code : kCodes)
-        if (err.find(code) != std::wstring::npos) return true;
-    return false;
+    const size_t n = wcslen(prefix);
+    return s.size() >= n && _wcsnicmp(s.c_str(), prefix, n) == 0;
 }
 
-bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
-             int timeoutMs, bool direct, bool lenientTls)
+std::wstring TrimWs(const std::wstring& s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) ++a;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) --b;
+    return s.substr(a, b - a);
+}
+
+// 单次请求，**不跟随重定向**。
+enum class GetResult { Ok, Redirect, Fail };
+
+GetResult HttpGetOnce(const std::wstring& url, std::string& body, std::wstring& err,
+                      int timeoutMs, bool direct, bool lenientTls, std::wstring& location)
 {
     body.clear();
     err.clear();
+    location.clear();
 
     // 动态分配 host/path 缓冲，长 URL（比如自建内网签名地址）也不会被 2 KB 截断
     std::vector<wchar_t> hostBuf(url.size() + 1, L'\0');
@@ -129,11 +139,11 @@ bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
     uc.dwUrlPathLength = (DWORD)pathBuf.size();
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
         err = L"URL 解析失败";
-        return false;
+        return GetResult::Fail;
     }
     if (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS) {
         err = L"只支持 http/https 数据源";
-        return false;
+        return GetResult::Fail;
     }
 
     std::wstring host(hostBuf.data(), uc.dwHostNameLength);
@@ -157,7 +167,7 @@ bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
     }
     if (!session) {
         err = CodeText(L"WinHttpOpen 失败", GetLastError());
-        return false;
+        return GetResult::Fail;
     }
     const DWORD tmo = timeoutMs > 0 ? (DWORD)timeoutMs : kTimeoutMs;
     WinHttpSetTimeouts(session.get(), tmo, tmo, tmo, tmo);
@@ -170,7 +180,7 @@ bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
     WinHttpHandle conn(WinHttpConnect(session.get(), host.c_str(), uc.nPort, 0));
     if (!conn) {
         err = CodeText(L"连接失败", GetLastError());
-        return false;
+        return GetResult::Fail;
     }
 
     WinHttpHandle req(WinHttpOpenRequest(conn.get(), L"GET", path.c_str(), nullptr,
@@ -178,7 +188,7 @@ bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
                                          https ? WINHTTP_FLAG_SECURE : 0));
     if (!req) {
         err = CodeText(L"请求创建失败", GetLastError());
-        return false;
+        return GetResult::Fail;
     }
 
     // 这些请求都不需要客户端证书。某些机器上证书库里会有一张没有私钥的
@@ -203,11 +213,11 @@ bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
     if (!WinHttpSendRequest(req.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
         err = CodeText(L"请求发送失败", GetLastError());
-        return false;
+        return GetResult::Fail;
     }
     if (!WinHttpReceiveResponse(req.get(), nullptr)) {
         err = CodeText(L"接收响应失败", GetLastError());
-        return false;
+        return GetResult::Fail;
     }
 
     DWORD status = 0;
@@ -217,30 +227,49 @@ bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &len,
                              WINHTTP_NO_HEADER_INDEX)) {
         err = CodeText(L"读取状态码失败", GetLastError());
-        return false;
+        return GetResult::Fail;
+    }
+
+    // 3xx：把 Location 交给调用方跟随（WinHTTP 自己不会跟）
+    if (status >= 300 && status < 400) {
+        DWORD need = 0;
+        WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                            nullptr, &need, WINHTTP_NO_HEADER_INDEX);
+        if (need > 0) {
+            std::vector<wchar_t> buf(need / sizeof(wchar_t) + 1, L'\0');
+            DWORD got = (DWORD)(buf.size() * sizeof(wchar_t));
+            if (WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_LOCATION,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, buf.data(), &got,
+                                    WINHTTP_NO_HEADER_INDEX)) {
+                location.assign(buf.data(), wcslen(buf.data()));
+                return GetResult::Redirect;
+            }
+        }
+        err = HttpStatusText(status);
+        return GetResult::Fail;
     }
     if (status != 200) {
         err = HttpStatusText(status);
-        return false;
+        return GetResult::Fail;
     }
 
     for (;;) {
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(req.get(), &avail)) {
             err = CodeText(L"读取响应失败", GetLastError());
-            return false;
+            return GetResult::Fail;
         }
         if (avail == 0) break;
         if (body.size() + (size_t)avail > kMaxBody) {
             err = L"响应过大（超过 1 MiB）";
-            return false;
+            return GetResult::Fail;
         }
 
         std::string chunk((size_t)avail, '\0');
         DWORD read = 0;
         if (!WinHttpReadData(req.get(), chunk.data(), avail, &read) || read == 0) {
             err = CodeText(L"读取响应失败", GetLastError());
-            return false;
+            return GetResult::Fail;
         }
         chunk.resize((size_t)read);
         body += chunk;
@@ -248,7 +277,145 @@ bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
 
     if (body.empty()) {
         err = L"响应为空";
+        return GetResult::Fail;
+    }
+    return GetResult::Ok;
+}
+
+} // namespace
+
+bool IsTlsCertErrorText(const std::wstring& err)
+{
+    // 这些码都是「证书本身不可信/不匹配」，lenient 标志能救回来；
+    // 12185（客户端证书缺私钥）不属于其中，降级也没用。
+    static const wchar_t* kCodes[] = {
+        L"12037", L"12038", L"12045", L"12057",
+        L"12169", L"12170", L"12175", L"12179",
+    };
+    // 按「完整的数字串」比对，而不是子串：子串匹配会把 112037 这种更长的
+    // 数字误判成 12037，白白触发一次 TLS 降级。
+    size_t i = 0;
+    while (i < err.size()) {
+        if (err[i] < L'0' || err[i] > L'9') { ++i; continue; }
+        size_t j = i;
+        while (j < err.size() && err[j] >= L'0' && err[j] <= L'9') ++j;
+        if (j - i >= 4) {   // WinHTTP 错误码是 5 位；HTTP 状态码 3 位不用管
+            const std::wstring run = err.substr(i, j - i);
+            for (const wchar_t* code : kCodes)
+                if (run == code) return true;
+        }
+        i = j;
+    }
+    return false;
+}
+
+bool ResolveRedirectUrl(const std::wstring& base, const std::wstring& location,
+                        std::wstring& out, std::wstring& err)
+{
+    out.clear();
+    err.clear();
+
+    const std::wstring loc = TrimWs(location);
+    if (loc.empty()) {
+        err = L"重定向的 Location 为空";
+        return false;
+    }
+
+    if (StartsWithNoCase(loc, L"http://") || StartsWithNoCase(loc, L"https://")) {
+        out = loc;
+    } else {
+        // 带了别的 scheme（ftp:// / mailto: / javascript: …）一律拒：
+        // 不能当成相对路径拼到 base 上 —— 那样会得到一个看着合法、其实没意义的 URL。
+        const size_t firstSlash = loc.find_first_of(L"/?#");
+        const size_t colon = loc.find(L':');
+        if (colon != std::wstring::npos &&
+            (firstSlash == std::wstring::npos || colon < firstSlash)) {
+            err = L"重定向到不支持的协议（只支持 http/https）";
+            return false;
+        }
+
+        const size_t p = base.find(L"://");
+        if (p == std::wstring::npos) {
+            err = L"重定向的基准地址无法解析";
+            return false;
+        }
+        const std::wstring scheme = base.substr(0, p);
+        const size_t authEnd = base.find_first_of(L"/?#", p + 3);
+        const std::wstring authority =
+            base.substr(p + 3, (authEnd == std::wstring::npos ? base.size() : authEnd) - (p + 3));
+        if (authority.empty()) {
+            err = L"重定向的基准地址缺少主机名";
+            return false;
+        }
+
+        if (StartsWithNoCase(loc, L"//")) {
+            out = scheme + L":" + loc;                    // 协议相对地址
+        } else if (loc[0] == L'/') {
+            out = scheme + L"://" + authority + loc;      // 根相对路径
+        } else {
+            // 相对路径：把 base 路径里最后一个 '/' 之后的部分换掉
+            std::wstring path = (authEnd == std::wstring::npos) ? std::wstring(L"/")
+                                                                 : base.substr(authEnd);
+            const size_t q = path.find_first_of(L"?#");
+            if (q != std::wstring::npos) path.resize(q);
+            const size_t lastSlash = path.find_last_of(L'/');
+            path = (lastSlash == std::wstring::npos) ? std::wstring(L"/")
+                                                     : path.substr(0, lastSlash + 1);
+            out = scheme + L"://" + authority + path + loc;
+        }
+    }
+
+    const bool outHttps = StartsWithNoCase(out, L"https://");
+    const bool outHttp  = StartsWithNoCase(out, L"http://");
+    if (!outHttps && !outHttp) {
+        err = L"重定向到不支持的协议（只支持 http/https）";
+        return false;
+    }
+    // https 不许降级到明文 http：响应会被中间人随意改写
+    if (StartsWithNoCase(base, L"https://") && !outHttps) {
+        err = L"重定向到明文 http，已拒绝（避免响应被中间人篡改）";
         return false;
     }
     return true;
+}
+
+bool HttpGet(const std::wstring& url, std::string& body, std::wstring& err,
+             int timeoutMs, bool direct, bool lenientTls)
+{
+    body.clear();
+    err.clear();
+
+    const int total = timeoutMs > 0 ? timeoutMs : (int)kTimeoutMs;
+    const ULONGLONG t0 = GetTickCount64();
+    std::wstring current = url;
+
+    for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+        int budget = total;
+        if (hop > 0) {
+            // 重定向不额外加时间：每一跳只能用总预算里剩下的部分
+            const ULONGLONG used = GetTickCount64() - t0;
+            if (used >= (ULONGLONG)total) {
+                body.clear();
+                err = L"重定向后超时预算已用完";
+                return false;
+            }
+            budget = (int)((ULONGLONG)total - used);
+        }
+
+        std::wstring location;
+        const GetResult r = HttpGetOnce(current, body, err, budget, direct, lenientTls, location);
+        if (r == GetResult::Ok) return true;
+        if (r == GetResult::Fail) return false;
+
+        if (hop == kMaxRedirects) {
+            body.clear();
+            err = L"重定向次数过多（超过 " + std::to_wstring(kMaxRedirects) + L" 次）";
+            return false;
+        }
+        std::wstring next;
+        if (!ResolveRedirectUrl(current, location, next, err)) return false;
+        current = next;
+        body.clear();
+    }
+    return false;
 }

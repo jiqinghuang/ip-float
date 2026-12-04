@@ -196,6 +196,9 @@ void TestHostingGuess()
     Check(!OrgLooksLikeHosting(L""), "hosting: 空名不算");
     // 「cloud」「server」这类太泛的词故意不放进表里
     Check(!OrgLooksLikeHosting(L"Cloud Valley Telecom"), "hosting: 泛词不误判");
+    // 词边界：名字里含子串但不是那个词
+    Check(!OrgLooksLikeHosting(L"Awsome Telecom"), "hosting: 子串不误判");
+    Check(!OrgLooksLikeHosting(L"AmazonWebServices"), "hosting: 连写不误判");
 }
 
 void TestTlsErrors()
@@ -205,6 +208,48 @@ void TestTlsErrors()
     Check(!IsTlsCertErrorText(L"12029：无法连接"), "tls non-cert 12029");
     Check(!IsTlsCertErrorText(L"HTTP 403"), "tls non-cert http");
     Check(!IsTlsCertErrorText(L""), "tls empty");
+    Check(IsTlsCertErrorText(L"请求发送失败 12175：TLS 安全通道失败"), "tls cert 带前缀");
+    // 按完整数字串比对：更长的数字里含这些码不该算
+    Check(!IsTlsCertErrorText(L"112037：更长的数字"), "tls 不被子串误判");
+    Check(!IsTlsCertErrorText(L"120375"), "tls 不被子串误判（尾部）");
+}
+
+void TestRedirectResolve()
+{
+    std::wstring out, err;
+
+    Check(ResolveRedirectUrl(L"http://a.example/ip.json", L"https://b.example/x.json", out, err),
+          "redirect: 绝对地址");
+    CheckW(out, L"https://b.example/x.json", "redirect: 绝对地址的结果");
+
+    Check(ResolveRedirectUrl(L"https://a.example:8443/ip.json", L"/v2/ip.json", out, err),
+          "redirect: 根相对路径");
+    CheckW(out, L"https://a.example:8443/v2/ip.json", "redirect: 根相对的结果");
+
+    Check(ResolveRedirectUrl(L"https://a.example/api/ip.json", L"//cdn.example/ip.json", out, err),
+          "redirect: 协议相对地址");
+    CheckW(out, L"https://cdn.example/ip.json", "redirect: 协议相对的结果");
+
+    Check(ResolveRedirectUrl(L"https://a.example/api/v1/ip.json", L"v2/ip.json", out, err),
+          "redirect: 相对路径");
+    CheckW(out, L"https://a.example/api/v1/v2/ip.json", "redirect: 相对路径的结果");
+
+    Check(ResolveRedirectUrl(L"http://a.example/ip.json", L" https://b.example/x  ", out, err),
+          "redirect: 首尾空白");
+    CheckW(out, L"https://b.example/x", "redirect: 空白被裁掉");
+
+    // http → https 升级允许；https → 明文 http 拒绝（响应会被中间人改写）
+    Check(ResolveRedirectUrl(L"http://a.example/ip.json", L"https://a.example/ip.json", out, err),
+          "redirect: http 升 https 允许");
+    Check(!ResolveRedirectUrl(L"https://a.example/ip.json", L"http://a.example/ip.json", out, err),
+          "redirect: https 降级 http 被拒");
+    Check(!err.empty(), "redirect: 降级有原因");
+
+    Check(!ResolveRedirectUrl(L"https://a.example/ip.json", L"ftp://a.example/ip.json", out, err),
+          "redirect: 非 http/https 被拒");
+    Check(!ResolveRedirectUrl(L"https://a.example/ip.json", L"", out, err),
+          "redirect: 空 Location 被拒");
+    Check(!ResolveRedirectUrl(L"没有协议", L"/x", out, err), "redirect: 基准地址不合法被拒");
 }
 
 void TestShortAsn()
@@ -221,6 +266,23 @@ void TestShortAsn()
 
     IpInfo c;
     CheckW(ShortAsn(c), L"", "short asn empty");
+
+    // 词边界：Amazon Web Services 命中，Awsome / AmazonWebServices 不命中
+    IpInfo d;
+    d.asn = L"AS16509";
+    d.org = L"Amazon Web Services, Inc.";
+    CheckW(ShortAsn(d), L"AS16509 AWS", "short asn aws（分词）");
+
+    IpInfo e;
+    e.asn = L"AS64500";
+    e.org = L"Awsome Hosting LLC";
+    Check(ShortAsn(e).find(L"AWS") == std::wstring::npos, "short asn: 子串不误判成 AWS");
+    CheckW(ShortAsn(e), L"AS64500 Awsome Hosting", "short asn: 回退到通用缩写");
+
+    IpInfo f;
+    f.asn = L"AS64501";
+    f.org = L"AmazonWebServices";
+    Check(ShortAsn(f).find(L"AWS") == std::wstring::npos, "short asn: 连写不误判成 AWS");
 }
 
 void TestAgo()
@@ -265,6 +327,7 @@ int main()
     TestParse();
     TestUtcOffset();
     TestTlsErrors();
+    TestRedirectResolve();
     TestExpectedText();
     TestHostingGuess();
     TestShortAsn();

@@ -5,6 +5,31 @@
 #include <cwchar>
 #include <cwctype>
 
+namespace {
+
+bool IsWordChar(wchar_t c)
+{
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+}
+
+// 词边界匹配：命中处前后不能紧贴字母数字。
+// 纯子串匹配会把 "Awsome Hosting" 里的 "aws" 当成 AWS、把 "Akamai" 一律标成 Linode。
+bool HasWord(const std::wstring& hay, const std::wstring& needle)
+{
+    if (needle.empty()) return false;
+    size_t pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::wstring::npos) {
+        const bool leftOk = (pos == 0) || !IsWordChar(hay[pos - 1]);
+        const size_t end = pos + needle.size();
+        const bool rightOk = (end >= hay.size()) || !IsWordChar(hay[end]);
+        if (leftOk && rightOk) return true;
+        ++pos;
+    }
+    return false;
+}
+
+} // namespace
+
 // ── 解析 ────────────────────────────────────────────────────────────────────
 
 bool ParseIpInfo(const std::string& json, const std::wstring& source, IpInfo& out,
@@ -121,12 +146,13 @@ std::wstring ShortAsn(const IpInfo& info){
 
     std::wstring shown = info.org;
     for (const Alias& a : aliases) {
-        // 逐个候选词做子串匹配，避免引入正则
+        // 逐个候选词做**词边界**匹配（不引入正则）：子串匹配会误伤
+        // "Awsome Hosting" 里的 aws 这类名字
         const wchar_t* p = a.pattern;
         while (*p) {
             const wchar_t* bar = wcschr(p, L'|');
             size_t len = bar ? (size_t)(bar - p) : wcslen(p);
-            if (len > 0 && lower.find(std::wstring(p, len)) != std::wstring::npos) {
+            if (len > 0 && HasWord(lower, std::wstring(p, len))) {
                 shown = a.name;
                 break;
             }
@@ -182,7 +208,7 @@ bool OrgLooksLikeHosting(const std::wstring& org)
     lower.reserve(org.size());
     for (wchar_t ch : org) lower += (wchar_t)towlower(ch);
     for (const wchar_t* k : kKeys)
-        if (lower.find(k) != std::wstring::npos) return true;
+        if (HasWord(lower, k)) return true;
     return false;
 }
 
