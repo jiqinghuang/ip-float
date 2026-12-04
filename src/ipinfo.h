@@ -27,5 +27,10 @@ bool ParseIpInfo(const std::string& json, const std::wstring& source, IpInfo& ou
 // 把 "AS20473 The Constant Company, LLC" 压成 "AS20473 Vultr"
 std::wstring ShortAsn(const IpInfo& info);
 
+// 按运营商名猜是不是机房（免费数据源都不给 hosting / proxy 标记：
+// ipwho.is 免费档明确不含 Security data，ipinfo 免费 /json 也没有 privacy 字段）。
+// 纯启发式：命中也只是「疑似机房」，不参与任何判定。
+bool OrgLooksLikeHosting(const std::wstring& org);
+
 // "+0800" / "-0500" → 分钟；不合法返回 kNoOffset
 int ParseUtcOffset(const std::string& s);

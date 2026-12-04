@@ -112,6 +112,21 @@ IniLocation ResolveIniPath(const std::wstring& overridePath)
     return IniLocation{ portable, true };
 }
 
+std::wstring ResolveIniPathReadOnly(const std::wstring& overridePath)
+{
+    if (!overridePath.empty()) return overridePath;
+
+    // 只看「文件在不在」，不做可写性探测：--diag 不该有建目录 / 搬配置这种副作用。
+    std::wstring appdata = GetEnv(L"APPDATA");
+    if (!appdata.empty()) {
+        const std::wstring p = appdata + L"\\ip-float\\settings.ini";
+        if (FileExists(p)) return p;
+    }
+    const std::wstring portable = ExeDir() + L"\\ip-float.ini";
+    if (FileExists(portable)) return portable;
+    return std::wstring();
+}
+
 bool LoadConfig(const std::wstring& path, Config& cfg)
 {
     Config s;

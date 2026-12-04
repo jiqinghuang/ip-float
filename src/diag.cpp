@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "config.h"
 #include "http.h"
 #include "ipinfo.h"
 #include "netinfo.h"
@@ -52,13 +53,15 @@ std::wstring Trim(const std::wstring& s);
 
 // 用 Akamai 的 whoami 反查「我这台机器的 DNS 解析器出口 IP」：
 // whoami.akamai.net 的 A 记录是按查询来源应答的，返回的就是递归解析器的地址。
-std::wstring QueryResolverIp(DNS_STATUS& status)
+std::wstring QueryResolverIp(DNS_STATUS& status, bool bypassCache)
 {
     DNS_RECORDW* rec = nullptr;
-    // 不用 DNS_QUERY_BYPASS_CACHE：解析器地址很少变，走系统缓存能把每次 1.5 秒降到 0。
-    // 真变了也有 TTL 兜底，而且它只影响「DNS 那一行」的展示。
+    // 默认走系统缓存：解析器地址很少变，能把每次 1.5 秒降到 0。
+    // 用户显式刷新（force）时必须绕过缓存 —— 否则切完 VPN 之后
+    // 「立即刷新」还会继续显示旧解析器，只能干等 TTL 过期。
     status = DnsQuery_W(L"whoami.akamai.net", DNS_TYPE_A,
-                        0, nullptr, &rec, nullptr);
+                        bypassCache ? DNS_QUERY_BYPASS_CACHE : 0,
+                        nullptr, &rec, nullptr);
     if (status != 0 || !rec) return std::wstring();
 
     std::wstring ip;
@@ -295,7 +298,7 @@ std::wstring DnsErrorText(long code)
     }
 }
 
-void ProbeDns(ProbeInput& out, ProbeCache& c)
+void ProbeDns(ProbeInput& out, ProbeCache& c, bool force)
 {
     // 这一项失败就整行变灰，代价太高。而且失败常发生在"刚切网络"的瞬间：
     // 那时解析器会返回空应答（9501），立刻重试会撞上同一个坏状态，所以要间隔一下。
@@ -303,7 +306,7 @@ void ProbeDns(ProbeInput& out, ProbeCache& c)
     std::wstring rip;
     for (int attempt = 0; attempt < 3 && rip.empty(); ++attempt) {
         if (attempt) Sleep(250);
-        rip = QueryResolverIp(st);
+        rip = QueryResolverIp(st, force);
     }
 
     if (rip.empty()) {
@@ -348,33 +351,6 @@ std::wstring Trim(const std::wstring& s)
     return s.substr(a, b - a);
 }
 
-// ipwho.is：geo + connection(asn/org) + timezone.offset（秒）
-bool FillGeo(const std::string& json, ExitProbe& e)
-{
-    // 优先取国家码：DNS 那一行比的是国家码，两边必须同一套口径，
-    // 否则「China」和「CN」会被判成不同国。
-    e.country = Utf8ToWide(JsonStr(json, "country_code"));
-    if (e.country.empty()) e.country = Utf8ToWide(JsonStr(json, "country"));
-    e.region = Utf8ToWide(JsonStr(json, "region"));
-    e.city   = Utf8ToWide(JsonStr(json, "city"));
-
-    std::wstring org = Utf8ToWide(JsonStr(json, "connection.org"));
-    if (org.empty()) org = Utf8ToWide(JsonStr(json, "org"));
-    if (org.empty()) org = Utf8ToWide(JsonStr(json, "isp"));
-    e.org = org;
-
-    bool found = false;
-    long long asn = JsonInt(json, "connection.asn", found);
-    if (!found) asn = JsonInt(json, "asn", found);
-    if (found && asn > 0) e.asn = L"AS" + std::to_wstring(asn);
-
-    long long off = JsonInt(json, "timezone.offset", found);
-    if (!found) off = JsonInt(json, "offset", found);
-    if (found) e.utcOffsetMinutes = (int)(off / 60);
-
-    return !e.country.empty();
-}
-
 bool WriteFileUtf8(const std::wstring& path, const std::wstring& text, bool bom)
 {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
@@ -408,10 +384,11 @@ std::wstring SplitPaths(const std::wstring& in, std::wstring& jsonPath)
 const wchar_t* SevW(Sev s)
 {
     switch (s) {
-        case Sev::Ok:   return L"OK";
-        case Sev::Warn: return L"WARN";
-        case Sev::Bad:  return L"BAD";
-        default:        return L"--";
+        case Sev::Ok:      return L"OK";
+        case Sev::Warn:    return L"WARN";
+        case Sev::Bad:     return L"BAD";
+        case Sev::Unknown: return L"UNK";
+        default:           return L"--";
     }
 }
 
@@ -451,6 +428,7 @@ void RedactText(std::wstring& s, const ProbeInput& in, const NetFacts& f)
     ReplaceAll(s, f.publicV6, L"<LOCAL_V6>");
     ReplaceAll(s, in.v6.ip, L"<IPv6>");
     ReplaceAll(s, in.v4.ip, L"<IPv4>");
+    ReplaceAll(s, in.v4Direct.ip, L"<IPv4_DIRECT>");
     ReplaceAll(s, in.dnsResolverIp, L"<DNS>");
     ReplaceAll(s, f.lanIp, L"<LAN>");
     ReplaceAll(s, f.proxyServer, L"<PROXY>");
@@ -459,6 +437,10 @@ void RedactText(std::wstring& s, const ProbeInput& in, const NetFacts& f)
     ReplaceAll(s, f.lanAdapter, L"<ADAPTER>");
 }
 
+} // namespace
+
+// 脱敏后的诊断副本：把 IP / 网卡名 / 代理地址换成占位符，判定结果不变。
+// 导出给 GUI 用（诊断面板的「复制脱敏」），和 --diag --redact 是同一套。
 void RedactDiagnosis(Diagnosis& d, const ProbeInput& in, const NetFacts& f)
 {
     RedactText(d.summary, in, f);
@@ -469,18 +451,43 @@ void RedactDiagnosis(Diagnosis& d, const ProbeInput& in, const NetFacts& f)
     }
 }
 
-} // namespace
-
-bool ProbeExits(const IpInfo& base, ProbeInput& out,
-                const std::wstring& expectedCountry, const std::wstring& expectedAsn,
-                bool force)
+// 按顺序试数据源，第一个能解析出 IpInfo 的就返回 true。
+// err 是最后一条短原因；errFull 把每个源的原因并列（ipinfo 429 + 兜底 403 时，
+// 只看最后一条会让人以为是自己的出口被封）。
+bool FetchIpInfo(const std::vector<std::wstring>& sources, IpInfo& out,
+                 std::wstring& err, std::wstring& errFull)
 {
-    out = ProbeInput();
+    std::wstring lastErr = L"没有可用数据源";
+    std::wstring allErr;
+    for (const std::wstring& url : sources) {
+        std::string body;
+        std::wstring e;
+        if (HttpGet(url, body, e)) {
+            if (ParseIpInfo(body, url, out, e)) return true;
+        }
+        lastErr = e;
+        allErr += (allErr.empty() ? L"" : L"；") + SourceHost(url) + L"：" + e;
+    }
+    err = lastErr;
+    errFull = allErr.empty() ? lastErr : allErr;
+    return false;
+}
+
+namespace {
+
+// 探测核心：GUI 的第二阶段与 --diag 共用，保证两边结论一致。
+// base = 主数据源的结果；out.facts / out.factsOk 由调用方填好；
+// fetchErr 非空时作为「主数据源不可用」的原因。
+void FillProbeInput(const IpInfo& base, const std::wstring& fetchErr, ProbeInput& out,
+                    const std::wstring& expectedCountry, const std::wstring& expectedAsn,
+                    bool force, ProbeCache& c)
+{
     out.expectedCountry = expectedCountry;
     out.expectedAsn = expectedAsn;
-    // 采集失败也要把 factsOk 带走：否则 Diagnose 会把「没读到」当成
-    // 「没隧道、没代理」，直接给出「未发现泄漏」的假绿。
-    out.factsOk = CollectNetFacts(out.facts);
+
+    // 主数据源走的是系统代理 / TUN；直连回显（icanhazip）绕过系统代理。
+    // 两条路的出口可能不同，诊断里必须能区分。
+    const bool proxyPath = out.facts.proxyEnabled || out.facts.pacConfigured;
 
     const IpKind baseKind = ClassifyIp(base.ip);
     if (baseKind == IpKind::V4) {
@@ -492,11 +499,13 @@ bool ProbeExits(const IpInfo& base, ProbeInput& out,
         out.v4.asn     = base.asn;
         out.v4.org     = base.org;
         out.v4.utcOffsetMinutes = base.utcOffsetMinutes;
+        out.v4.viaProxy = proxyPath;
     } else if (baseKind == IpKind::V6) {
         // 主源走了 IPv6：卡片显示这个地址没问题，但不能把它冒充成 IPv4 出口。
         // 诊断要的 v4 出口单独补一次；v6 直接用主源结果，避免再撞一次慢探测。
         out.v4.err = L"主数据源返回 IPv6，正在单独探测 IPv4";
-        ProbeV4Exit(out.v4, 2500, g_cache);
+        ProbeV4Exit(out.v4, 2500, c);
+        out.v4.viaProxy = false;
 
         out.v6.ok = true;
         out.v6.ip = base.ip;
@@ -506,18 +515,19 @@ bool ProbeExits(const IpInfo& base, ProbeInput& out,
         out.v6.asn = base.asn;
         out.v6.org = base.org;
         out.v6.utcOffsetMinutes = base.utcOffsetMinutes;
+        out.v6.viaProxy = proxyPath;
         if (out.v6.asn.empty() || out.v6.country.empty())
-            FillIpGeo(out.v6.ip, out.v6, g_cache);
+            FillIpGeo(out.v6.ip, out.v6, c);
     } else {
-        out.v4.err = L"没有可用的出口 IP";
+        out.v4.err = fetchErr.empty() ? L"没有可用的出口 IP" : fetchErr;
     }
 
     // 时区偏移：数据源没给就问 ipwho.is（免费、无 key）。
     // 只取 offset / org，不覆盖已有的国家城市——那个 IP 可能是另一协议族的。
     // 时区偏移只跟出口 IP 有关，同一个出口不必每轮重查（每次 1~3 秒）。
     if (out.v4.ok && out.v4.utcOffsetMinutes == kNoOffset &&
-        !g_cache.offsetIp.empty() && g_cache.offsetIp == out.v4.ip) {
-        out.v4.utcOffsetMinutes = g_cache.offsetValue;
+        !c.offsetIp.empty() && c.offsetIp == out.v4.ip) {
+        out.v4.utcOffsetMinutes = c.offsetValue;
     }
 
     // 主源本来就是 v4 时才用 kUrlGeo 补偏移；v6 主源的 v4 由 ProbeV4Exit
@@ -531,8 +541,8 @@ bool ProbeExits(const IpInfo& base, ProbeInput& out,
             if (!found) off = JsonInt(body, "offset", found);
             if (found) {
                 out.v4.utcOffsetMinutes = (int)(off / 60);
-                g_cache.offsetIp = out.v4.ip;
-                g_cache.offsetValue = out.v4.utcOffsetMinutes;
+                c.offsetIp = out.v4.ip;
+                c.offsetValue = out.v4.utcOffsetMinutes;
             }
             if (out.v4.org.empty()) {
                 out.v4.org = Utf8ToWide(JsonStr(body, "connection.org"));
@@ -546,70 +556,99 @@ bool ProbeExits(const IpInfo& base, ProbeInput& out,
         }
     }
 
+    // v4 直连：只有「主源走代理拿到 v4」时才需要单独探一次。
+    // 不走代理的 v4 程序从另一条路出去，两者不同就是一类泄漏 ——
+    // 以前这一类完全检测不到，而且 GUI 与 --diag 会给出不同的 v4 出口。
+    if (baseKind == IpKind::V4 && proxyPath) {
+        out.v4DirectChecked = true;
+        ProbeV4Exit(out.v4Direct, 2500, c);
+        out.v4Direct.viaProxy = false;
+    }
+
     // v6 出口：主源是 v4 时才需要单独探；主源是 v6 的话上面已经用上了。
     if (baseKind == IpKind::V4) {
         ProbeV6Exit(out.v6, 2500,
                     out.v4.ip + L"|" + (out.facts.tunDefaultV6 ? L"1" : L"0") +
-                    (out.facts.hasPublicV6 ? L"1" : L"0"), force, g_cache);
+                    (out.facts.hasPublicV6 ? L"1" : L"0"), force, c);
+        out.v6.viaProxy = false;
     }
 
-    ProbeDns(out, g_cache);
+    // 免费数据源都不给机房 / 代理标记（ipwho.is 免费档明确不含 Security data），
+    // 只能按运营商名猜；诊断里写的是「疑似机房」。
+    out.v4.isHosting = OrgLooksLikeHosting(out.v4.org);
 
+    ProbeDns(out, c, force);
+}
+
+} // namespace
+
+bool ProbeExits(const IpInfo& base, ProbeInput& out,
+                const std::wstring& expectedCountry, const std::wstring& expectedAsn,
+                bool force)
+{
+    out = ProbeInput();
+    // 采集失败也要把 factsOk 带走：否则 Diagnose 会把「没读到」当成
+    // 「没隧道、没代理」，直接给出「未发现泄漏」的假绿。
+    out.factsOk = CollectNetFacts(out.facts);
+    FillProbeInput(base, std::wstring(), out, expectedCountry, expectedAsn, force, g_cache);
     return true;
 }
 
-bool RunDiag(const std::wstring& outPath, bool redact, DiagFailOn failOn,
-             std::wstring& err, int& exitCode)
+bool RunDiag(const DiagRequest& req, std::wstring& err, int& exitCode)
 {
     exitCode = 0;
-    if (outPath.empty()) {
+    if (req.outPath.empty()) {
         err = L"--diag 需要一个输出路径";
         return false;
     }
 
-    NetFacts facts;
-    // 采集失败也照样出报告：部分数据比没有数据有用
-    const bool factsOk = CollectNetFacts(facts);
+    // 读配置（只读，绝不写回）：数据源、期望出口、忽略时区都跟 GUI 走。
+    // 以前 --diag 完全不读配置，同一个网络在两处会给出不同结论 ——
+    // 比如 CI 里 --fail-on warn 会因为一个在 GUI 里已经关掉的时区检查而失败。
+    Config cfg;
+    const std::wstring iniPath = ResolveIniPathReadOnly(req.iniPath);
+    if (!iniPath.empty()) LoadConfig(iniPath, cfg);
 
-    ProbeInput in;
-    in.facts = facts;
-    in.factsOk = factsOk;
-
-    std::string body;
-    std::wstring herr;
-
-    // ── v4 出口 ──────────────────────────────────────────────────────
-    bool v4Lenient = false;
-    if (HttpGetIpEcho(kUrlV4, body, herr, 0, v4Lenient)) {
-        in.v4.ip = Trim(Utf8ToWide(body));
-        in.v4.ok = !in.v4.ip.empty();
-        in.v4.tlsLenient = v4Lenient;
-        if (!in.v4.ok) in.v4.err = L"响应为空";
-    } else {
-        in.v4.err = herr;
+    std::vector<std::wstring> sources;
+    if (req.sourceOverridden) {
+        if (!req.source.empty()) sources.push_back(req.source);
+    } else if (!cfg.source.empty()) {
+        sources.push_back(cfg.source);
+    }
+    if (sources.empty()) {
+        sources.push_back(L"https://ipinfo.io/json");
+        sources.push_back(L"https://ipwho.is/");
     }
 
-    // ── 归属 / ASN / 时区偏移 ────────────────────────────────────────
-    body.clear();
-    herr.clear();
-    if (HttpGet(kUrlGeo, body, herr)) {
-        FillGeo(body, in.v4);
-    } else if (in.v4.err.empty()) {
-        in.v4.err = herr;
-    }
-
-    // ── v6 出口 ──────────────────────────────────────────────────────
     ProbeCache localCache;
-    ProbeV6Exit(in.v6, 3000,
-                in.v4.ip + L"|" + (in.facts.tunDefaultV6 ? L"1" : L"0") +
-                (in.facts.hasPublicV6 ? L"1" : L"0"), /*force=*/true, localCache);
+    ProbeInput in;
+    // 采集失败也照样出报告：部分数据比没有数据有用
+    const bool factsOk = CollectNetFacts(in.facts);
+    in.factsOk = factsOk;
+    in.ignoreTimezone = cfg.ignoreTimezone;
 
-    ProbeDns(in, localCache);
+    // 主数据源（走系统代理 / TUN，和卡片同一条路）；探不到就单独探一次直连，
+    // 至少让报告里有一个 v4 出口，而不是整份报告空着。
+    IpInfo base;
+    std::wstring fetchErr, fetchErrFull;
+    const bool fetched = FetchIpInfo(sources, base, fetchErr, fetchErrFull);
+    FillProbeInput(base,
+                   fetched ? std::wstring()
+                           : (fetchErrFull.empty() ? fetchErr : fetchErrFull),
+                   in, cfg.expectedCountry, cfg.expectedAsn, /*force=*/true, localCache);
+    if (!fetched && !in.v4DirectChecked) {
+        in.v4DirectChecked = true;
+        ProbeV4Exit(in.v4Direct, 2500, localCache);
+        in.v4Direct.viaProxy = false;
+    }
+
+    const NetFacts& facts = in.facts;
 
     Diagnosis d = Diagnose(in);
     std::vector<Badge> badges = BuildBadges(d);
 
     // 判定用原始数据；展示/落盘用脱敏副本，避免把 LAN IP / 公网 IPv6 贴进 issue。
+    const bool redact = req.redact;
     Diagnosis reported = d;
     if (redact) RedactDiagnosis(reported, in, facts);
 
@@ -657,7 +696,7 @@ bool RunDiag(const std::wstring& outPath, bool redact, DiagFailOn failOn,
     if (redact) RedactText(t, in, facts);
 
     std::wstring jsonPath;
-    std::wstring txtPath = SplitPaths(outPath, jsonPath);
+    std::wstring txtPath = SplitPaths(req.outPath, jsonPath);
 
     if (!WriteFileUtf8(txtPath, t, true)) {
         err = L"写文件失败：" + txtPath;
@@ -670,7 +709,12 @@ bool RunDiag(const std::wstring& outPath, bool redact, DiagFailOn failOn,
     j += L"  \"evidence\": \"" + JsonEsc(reported.evidence) + L"\",\n";
     j += L"  \"redacted\": " + std::wstring(redact ? L"true" : L"false") + L",\n";
     j += L"  \"factsOk\": " + std::wstring(factsOk ? L"true" : L"false") + L",\n";
+    j += L"  \"inconclusive\": " + std::wstring(d.inconclusive ? L"true" : L"false") + L",\n";
     j += L"  \"exitV4\": \"" + JsonEsc(redact ? std::wstring(L"<IPv4>") : in.v4.ip) + L"\",\n";
+    j += L"  \"v4DirectChecked\": " + std::wstring(in.v4DirectChecked ? L"true" : L"false") + L",\n";
+    j += L"  \"exitV4Direct\": \"" +
+         JsonEsc((redact && !in.v4Direct.ip.empty()) ? std::wstring(L"<IPv4_DIRECT>")
+                                                    : in.v4Direct.ip) + L"\",\n";
     j += L"  \"exitV6\": \"" + JsonEsc(redact ? std::wstring(L"<IPv6>") : in.v6.ip) + L"\",\n";
     j += L"  \"v4TlsLenient\": " + std::wstring(in.v4.tlsLenient ? L"true" : L"false") + L",\n";
     j += L"  \"v6TlsLenient\": " + std::wstring(in.v6.tlsLenient ? L"true" : L"false") + L",\n";
@@ -691,11 +735,17 @@ bool RunDiag(const std::wstring& outPath, bool redact, DiagFailOn failOn,
         return false;
     }
 
+    // 退出码：2 = 判定命中（真发现问题）；3 = 关键探测失败、结论无从判断。
+    // 分开是为了让 CI 能区分「真泄漏」和「网络抽风」，而不是把两者都当成失败。
+    // 不给 --fail-on 时一律 0（调用方自己看报告）。
+    const DiagFailOn failOn = req.failOn;
     if (failOn == DiagFailOn::Bad && d.verdict == Sev::Bad) {
         exitCode = 2;
     } else if (failOn == DiagFailOn::Warn &&
                (d.verdict == Sev::Bad || d.verdict == Sev::Warn)) {
         exitCode = 2;
+    } else if (failOn != DiagFailOn::None && d.inconclusive) {
+        exitCode = 3;
     }
     return true;
 }

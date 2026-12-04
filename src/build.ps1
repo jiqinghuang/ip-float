@@ -157,7 +157,9 @@ if ($Test) {
         @{ Name = 'test_ipinfo';  Src = 'tests\test_ipinfo.cpp';  Extra = @('ipinfo.cpp', 'http.cpp') },
         @{ Name = 'test_probe';   Src = 'tests\test_probe.cpp';   Extra = @('probe.cpp') },
         @{ Name = 'test_config';  Src = 'tests\test_config.cpp';  Extra = @('config.cpp') },
-        @{ Name = 'test_netinfo'; Src = 'tests\test_netinfo.cpp'; Extra = @('netinfo.cpp') }
+        @{ Name = 'test_netinfo'; Src = 'tests\test_netinfo.cpp'; Extra = @('netinfo.cpp') },
+        @{ Name = 'test_diag';    Src = 'tests\test_diag.cpp';
+           Extra = @('diag.cpp', 'netinfo.cpp', 'config.cpp', 'probe.cpp', 'ipinfo.cpp', 'http.cpp') }
     )
 
     foreach ($suite in $suites) {
@@ -169,7 +171,7 @@ if ($Test) {
         foreach ($extra in $suite.Extra) { $testArgs += (Join-Path $here $extra) }
         $testArgs += @((Join-Path $here 'json.cpp'), (Join-Path $here 'util.cpp'),
                        '-lgdi32', '-luser32', '-lshell32', '-lws2_32', '-lwinhttp',
-                       '-ladvapi32', '-liphlpapi')
+                       '-ladvapi32', '-liphlpapi', '-ldnsapi')
 
         Write-Host "测试编译：$($suite.Name)"
         Remove-Item $outLog -Force -ErrorAction SilentlyContinue

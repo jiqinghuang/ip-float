@@ -32,6 +32,10 @@ struct IniLocation {
 // 写不进去才退到 exe 同目录的 ip-float.ini（便携用法）。
 IniLocation ResolveIniPath(const std::wstring& overridePath);
 
+// 只读解析：给 --diag 这类「读配置但绝不写」的模式用。
+// 不建目录、不做可写性探测、不迁移便携配置；两处都没有就返回空串（按默认值走）。
+std::wstring ResolveIniPathReadOnly(const std::wstring& overridePath);
+
 bool LoadConfig(const std::wstring& path, Config& cfg);
 bool SaveConfig(const std::wstring& path, const Config& cfg);
 

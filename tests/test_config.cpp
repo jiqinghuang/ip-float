@@ -90,6 +90,18 @@ int main()
     Check(!f.ignoreTimezone, "config: ignore timezone off");
 
     DeleteFileW(path.c_str());
+
+    // 只读解析：显式路径原样返回，而且**不许**顺手创建目录或文件
+    const std::wstring ro = ExeDir() + L"\\ip-float-readonly-probe.ini";
+    DeleteFileW(ro.c_str());
+    CheckW(ResolveIniPathReadOnly(ro), ro, "config: readonly keeps override");
+    Check(GetFileAttributesW(ro.c_str()) == INVALID_FILE_ATTRIBUTES,
+          "config: readonly 不创建文件");
+    // 不给路径时只会返回真实存在的那份配置（或者空串），同样不创建任何东西
+    const std::wstring autoPath = ResolveIniPathReadOnly(L"");
+    Check(autoPath.empty() || GetFileAttributesW(autoPath.c_str()) != INVALID_FILE_ATTRIBUTES,
+          "config: readonly 自动路径要么为空要么真实存在");
+
     if (g_failures == 0) {
         printf("\nall tests passed\n");
         return 0;

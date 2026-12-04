@@ -136,10 +136,16 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
     } else if (!diagPath.empty()) {
         std::wstring err;
         int code = 0;
-        DiagFailOn failOn = opt.diagFailOn == 1 ? DiagFailOn::Bad
-                          : opt.diagFailOn == 2 ? DiagFailOn::Warn
-                                                : DiagFailOn::None;
-        rc = RunDiag(diagPath, opt.diagRedact, failOn, err, code) ? code : 1;
+        DiagRequest req;
+        req.outPath = diagPath;
+        req.redact = opt.diagRedact;
+        req.failOn = opt.diagFailOn == 1 ? DiagFailOn::Bad
+                   : opt.diagFailOn == 2 ? DiagFailOn::Warn
+                                         : DiagFailOn::None;
+        req.iniPath = opt.iniPath;
+        req.sourceOverridden = opt.sourceOverridden;
+        req.source = opt.sourceOverride;
+        rc = RunDiag(req, err, code) ? code : 1;
     } else {
         rc = RunApp(opt);
     }

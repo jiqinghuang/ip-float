@@ -165,6 +165,27 @@ std::wstring ShortAsn(const IpInfo& info){
     return shown;
 }
 
+bool OrgLooksLikeHosting(const std::wstring& org)
+{
+    if (org.empty()) return false;
+    // 只放「机房 / 云厂商」特征明显的词；「cloud」「server」这类太泛的故意不放，
+    // 免得把名字里带它们的家宽 ISP 判成机房。
+    static const wchar_t* kKeys[] = {
+        L"amazon", L"aws", L"microsoft", L"azure", L"google", L"cloudflare",
+        L"digitalocean", L"linode", L"akamai", L"vultr", L"choopa", L"constant",
+        L"oracle", L"alibaba", L"aliyun", L"tencent", L"bandwagon", L"it7",
+        L"hetzner", L"ovh", L"leaseweb", L"contabo", L"hostinger", L"namecheap",
+        L"godaddy", L"datacenter", L"data center", L"hosting", L"vps",
+        L"colocation"
+    };
+    std::wstring lower;
+    lower.reserve(org.size());
+    for (wchar_t ch : org) lower += (wchar_t)towlower(ch);
+    for (const wchar_t* k : kKeys)
+        if (lower.find(k) != std::wstring::npos) return true;
+    return false;
+}
+
 // "+0800" / "-0500" → 分钟；格式不对返回 kNoOffset
 int ParseUtcOffset(const std::string& s)
 {
