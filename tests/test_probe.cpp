@@ -328,6 +328,28 @@ void TestFactsFailed()
           "facts: TUN/V6/路径 是实心灰（没测到）而不是空心");
 }
 
+// A-2 / A-3 的连带场景：只有 v6 走隧道 —— 不能说成「未使用」，也不能报泄漏
+void TestV6OnlyTunnel()
+{
+    printf("\n-- v6 only tunnel --\n");
+    ProbeInput in = Base();
+    in.facts.tunDefaultV4 = false;
+    in.facts.tunDefaultV6 = true;
+    in.facts.tunIfName = L"singbox_tun";
+    in.facts.tunAdapter = L"singbox_tun";
+    in.facts.proxyEnabled = false;
+    in.facts.proxyConfigured = false;
+    in.facts.proxyServer.clear();
+    Diagnosis d = Diagnose(in);
+
+    CheckW(d.Find(LineId::Tunnel)->value, L"仅接管 IPv6", "v6only: 隧道行写明只接管 v6");
+    CheckSev(d.Find(LineId::Tunnel)->sev, Sev::Ok, "v6only: 隧道行不是问题");
+    CheckSev(d.Find(LineId::V6Route)->sev, Sev::Ok, "v6only: v6 路由已接管");
+    CheckW(d.Find(LineId::V6Route)->value, L"已接管", "v6only: v6 路由的值");
+    CheckSev(d.Find(LineId::Proxy)->sev, Sev::Skip, "v6only: v4 直连，路径不适用");
+    CheckSev(d.verdict, Sev::Ok, "v6only: 总判定 OK（不是泄漏）");
+}
+
 void TestBadges()
 {
     printf("\n-- badges --\n");
@@ -366,6 +388,7 @@ int main()
     TestNoProxyV6Direct();
     TestProbeFailed();
     TestFactsFailed();
+    TestV6OnlyTunnel();
     TestBadges();
 
     if (g_failures == 0) {

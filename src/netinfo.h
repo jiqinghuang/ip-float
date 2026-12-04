@@ -12,11 +12,13 @@ struct NetFacts {
     bool         pacConfigured   = false;   // AutoConfigURL 非空（PAC 优先级高于 ProxyServer）
 
     // ── 隧道 ──────────────────────────────────────────────────────────
-    // 「是否接管」= 到目标的默认路由是否落在**物理网卡之外**的接口上。
-    // 用路由判定而不是网卡名匹配：名字可以随便改，路由表不会说谎。
+    // 「是否接管」= 到目标的默认路由落在的那块网卡**是不是隧道/虚拟网卡**
+    // （类型 / 名字 / 有没有 MAC 一起看，见 IsTunnelAdapter）。
+    // 故意不看「是不是主物理网卡」：多网卡机器上（有线 + Wi-Fi 同时连、
+    // Hyper-V / VMware 的 vEthernet）第二块物理网卡会被误判成隧道。
     bool         tunDefaultV4 = false;
     bool         tunDefaultV6 = false;
-    std::wstring tunAdapter;                // 接管 v4 的接口描述（空 = 没有）
+    std::wstring tunAdapter;                // 接管默认路由的隧道网卡（v4 优先，其次 v6；空 = 没有）
     std::wstring tunIfName;
 
     // ── 本机地址 ──────────────────────────────────────────────────────
@@ -38,6 +40,11 @@ struct NetFacts {
 
 // 全量采集；个别字段读不到只留空，不整体失败。
 bool CollectNetFacts(NetFacts& out);
+
+// 纯判定：这块网卡是不是隧道 / 虚拟网卡。不读系统，单测可以直接覆盖。
+// ifType 用 unsigned long 而不是 ULONG，是为了不让这份头文件带进 windows.h。
+bool IsTunnelAdapter(unsigned long ifType, bool hasMac, const std::wstring& desc,
+                     const std::wstring& friendly);
 
 // 轻量网络指纹：默认路由接口 + 本机地址 + 代理设置。
 // 只用于「变了就刷新」的去重，不参与任何判定；失败返回空串。

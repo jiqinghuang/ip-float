@@ -15,6 +15,13 @@
 
 namespace {
 
+#ifndef IF_TYPE_WWANPP
+#define IF_TYPE_WWANPP 243      // 蜂窝上网卡（MinGW 的 ipifcons.h 没带）
+#endif
+#ifndef IF_TYPE_WWANPP2
+#define IF_TYPE_WWANPP2 244
+#endif
+
 const wchar_t* kInetKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 const wchar_t* kLocKey  =
     L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
@@ -180,6 +187,51 @@ int ReadLocationConsent()
 
 } // namespace
 
+// ── 隧道网卡判定（纯函数，单测直接覆盖）──────────────────────────────
+// 判定对象是**默认路由落在的那块网卡**：它是不是隧道 / 虚拟网卡。
+// 旧实现是「它不是主物理网卡就算隧道」，多网卡机器上（有线 + Wi-Fi 同时连、
+// Hyper-V / VMware 的 vEthernet）会把第二块物理网卡误判成隧道。
+bool IsTunnelAdapter(unsigned long ifType, bool hasMac, const std::wstring& desc,
+                     const std::wstring& friendly)
+{
+    // 1) 类型直接说明问题：Wintun / WireGuard / sing-box / clash 走 131，
+    //    部分 VPN 客户端的私有虚拟网卡走 53。系统自带的 Teredo / 6to4 / ISATAP
+    //    也是 131 —— 它们确实把流量隧道化了，算隧道没毛病。
+    if (ifType == IF_TYPE_TUNNEL || ifType == IF_TYPE_PROP_VIRTUAL) return true;
+
+    // 2) 名字命中常见隧道 / 代理客户端（描述和友好名都看）。
+    static const wchar_t* kKeys[] = {
+        L"wintun", L"wireguard", L"sing-box", L"singbox", L"clash", L"mihomo",
+        L"tun2socks", L"openvpn", L"tap-windows", L"anyconnect", L"fortinet",
+        L"forticlient", L"zerotier", L"tailscale", L"nekoray", L"v2ray", L"xray",
+        L"tunnel", L"vpn"
+    };
+    auto hit = [](const std::wstring& s) {
+        if (s.empty()) return false;
+        std::wstring lower;
+        lower.reserve(s.size());
+        for (wchar_t c : s) lower += (wchar_t)towlower(c);
+        for (const wchar_t* k : kKeys)
+            if (lower.find(k) != std::wstring::npos) return true;
+        return false;
+    };
+    if (hit(desc) || hit(friendly)) return true;
+
+    // 3) 没有 MAC 的网卡通常是虚拟的 —— 但 PPPoE / 蜂窝 / 蓝牙 PAN 这类物理链路
+    //    本来就没有 MAC，不能因为「没 MAC」就算成隧道。
+    if (!hasMac) {
+        switch (ifType) {
+        case IF_TYPE_PPP:
+        case IF_TYPE_WWANPP:
+        case IF_TYPE_WWANPP2:
+            return false;
+        default:
+            return true;
+        }
+    }
+    return false;
+}
+
 bool CollectNetFacts(NetFacts& out)
 {
     out = NetFacts();
@@ -220,9 +272,9 @@ bool CollectNetFacts(NetFacts& out)
                            (out.pacConfigured ? L"pac" : L"-") + L"\n";
     }
 
-    // 主物理网卡：UP、非回环、有默认网关、**有 MAC**。
-    // 关键是有 MAC —— TUN 网卡（Wintun/DCO）同样有网关，而且枚举顺序还在前面，
-    // 不靠 MAC 区分就会把 TUN 认成物理网卡，于是「路由没走物理网卡」永远为假。
+    // 主物理网卡（只用来展示 LAN IP / 网卡名，**不参与隧道判定**）：
+    // UP、非回环、有默认网关、有 MAC，优先无线 / 以太。
+    // 隧道判定问的是「默认路由落在的那块网卡是不是隧道」，见 IsTunnelAdapter。
     const Adapter* primary = nullptr;
     for (const auto& a : ads) {
         if (!a.up || a.loopback || !a.hasGateway || a.if4 == 0 || !a.hasMac) continue;
@@ -259,30 +311,44 @@ bool CollectNetFacts(NetFacts& out)
         }
     }
 
-    // ── 隧道：默认路由是否落在物理网卡之外 ────────────────────────────
-    auto ifName = [&](DWORD idx, bool v6) -> std::wstring {
+    // ── 隧道：默认路由落在的那块网卡是不是隧道网卡 ────────────────────
+    auto findAdapter = [&](DWORD idx, bool v6) -> const Adapter* {
+        if (idx == 0) return nullptr;
         for (const auto& a : ads) {
-            if ((v6 ? a.if6 : a.if4) == idx) return a.friendly.empty() ? a.desc : a.friendly;
+            if ((v6 ? a.if6 : a.if4) == idx) return &a;
         }
-        return L"";
+        return nullptr;
+    };
+    auto adapterName = [](const Adapter& a) -> std::wstring {
+        return a.friendly.empty() ? a.desc : a.friendly;
+    };
+    auto isTunnel = [](const Adapter& a) {
+        return !a.loopback && IsTunnelAdapter(a.ifType, a.hasMac, a.desc, a.friendly);
     };
 
     DWORD idx4 = 0, idx6 = 0;
     std::wstring hop4, hop6;
     if (BestRoute(L"1.1.1.1", AF_INET, idx4, hop4)) {
         out.fingerprint += L"route4|" + std::to_wstring(idx4) + L"|" + hop4 + L"\n";
-        if (primary && primary->if4 != 0) {
-            out.tunDefaultV4 = (idx4 != primary->if4);
+        if (const Adapter* eg = findAdapter(idx4, false)) {
+            out.tunDefaultV4 = isTunnel(*eg);
             if (out.tunDefaultV4) {
-                out.tunIfName = ifName(idx4, false);
+                out.tunIfName = adapterName(*eg);
                 out.tunAdapter = out.tunIfName;
             }
         }
     }
     if (BestRoute(L"2606:4700:4700::1111", AF_INET6, idx6, hop6)) {
         out.fingerprint += L"route6|" + std::to_wstring(idx6) + L"|" + hop6 + L"\n";
-        if (primary && primary->if6 != 0) {
-            out.tunDefaultV6 = (idx6 != primary->if6);
+        // 这里不能要求「主网卡有 IPv6」才判定：物理网卡禁用 IPv6 时 Ipv6IfIndex 为 0，
+        // 那时 v6 默认路由必然落在别的网卡上，旧写法会把它判成「未接管」，
+        // 于是「有公网 v6 却没走隧道」被误报成泄漏。
+        if (const Adapter* eg = findAdapter(idx6, true)) {
+            out.tunDefaultV6 = isTunnel(*eg);
+            if (out.tunDefaultV6 && out.tunIfName.empty()) {
+                out.tunIfName = adapterName(*eg);
+                out.tunAdapter = out.tunIfName;
+            }
         }
     }
     out.fingerprint += L"tun|" + std::wstring(out.tunDefaultV4 ? L"4" : L"-") +

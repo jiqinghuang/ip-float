@@ -8,6 +8,7 @@ dist/
 test_ipinfo.exe
 test_probe.exe
 test_config.exe
+test_netinfo.exe
 ip-float-test-config.ini
 ip-float.exe
 

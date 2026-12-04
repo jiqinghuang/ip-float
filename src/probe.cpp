@@ -143,6 +143,11 @@ Diagnosis Diagnose(const ProbeInput& in)
     // ── 隧道 ──────────────────────────────────────────────────────────
     if (!factsOk) {
         Push(d, LineId::Tunnel, L"隧道", L"未知", Sev::Skip, factsNote);
+    } else if (!tunnelInUse && f.tunDefaultV6) {
+        // 只有 v6 走隧道：v4 仍直连（用户自己选的，不算泄漏，但要写清楚）
+        Push(d, LineId::Tunnel, L"隧道", L"仅接管 IPv6", Sev::Ok,
+             f.tunIfName.empty() ? std::wstring(L"IPv4 仍直连")
+                                 : (f.tunIfName + L"：IPv4 仍直连"));
     } else if (!tunnelInUse) {
         Push(d, LineId::Tunnel, L"隧道",
              f.tunAdapter.empty() ? L"未使用" : L"存在但未接管",
@@ -162,7 +167,7 @@ Diagnosis Diagnose(const ProbeInput& in)
     } else if (!f.hasPublicV6 && !f.tunDefaultV6) {
         Push(d, LineId::V6Route, L"IPv6 路由", L"本机无公网 IPv6", Sev::Skip,
              std::wstring(), /*na=*/true);
-    } else if (!tunnelInUse && !proxyInUse) {
+    } else if (!tunnelInUse && !f.tunDefaultV6 && !proxyInUse) {
         // 没开任何代理/隧道：v6 直连就是正常上网，不构成「泄漏」
         Push(d, LineId::V6Route, L"IPv6 路由", L"直连", Sev::Skip,
              L"未使用隧道或代理，不存在泄漏问题", /*na=*/true);
