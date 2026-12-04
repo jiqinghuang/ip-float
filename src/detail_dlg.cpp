@@ -4,6 +4,7 @@
 #include "util.h"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <dwmapi.h>
 
 #include <cstring>
@@ -61,6 +62,20 @@ struct DiagWin {
     int baseH = 0, smallH = 0;
     int btnH = 0, btnW = 0;
     int contentW = 0, btnTop = 0, clientH = 0;
+
+    // ── 窗口路径专用（离屏渲染不用）──────────────────────────────────
+    int contentH = 0;      // 可滚动内容的高度（不含按钮行）
+    int btnStripH = 0;     // 按钮行高度（含下边距）= clientH - contentH
+    int viewH = 0;         // 实际可见的客户区高度（被工作区夹过）
+    int btnTopView = 0;    // 按钮行在可见客户区里的 y（钉在底部）
+    int scrollY = 0;       // 内容滚动偏移
+    int maxScroll = 0;     // 最大滚动距离；0 = 内容放得下，不用滚
+    int maxContentW = 0;   // 0 = 不限；由工作区宽度决定
+    int sbW = 0;           // 自绘滚动条宽度
+
+    bool dragging = false; // 正在拖滚动条滑块
+    int  dragStartY = 0;
+    int  dragStartScroll = 0;
 };
 
 DiagWin* g_win = nullptr;
@@ -160,6 +175,11 @@ void LayoutRows(DiagWin& s, HDC dc)
     s.btnH     = ScalePx(30, s.scale);
     s.btnW     = ScalePx(76, s.scale);
     s.contentW = ScalePx(460, s.scale);
+    // 工作区窄的时候压缩宽度（maxContentW 由 Relayout 按工作区算好）
+    if (s.maxContentW > 0 && s.contentW > s.maxContentW) s.contentW = s.maxContentW;
+    // 标签列不能把值列挤没
+    const int roomW = s.contentW - s.pad * 2;
+    if (roomW > 0 && s.labelW > roomW / 2) s.labelW = roomW / 2;
 
     s.baseH  = TextLineH(dc, s.base);
     s.smallH = TextLineH(dc, s.small);
@@ -260,60 +280,129 @@ void LayoutRows(DiagWin& s, HDC dc)
     }
 
     y += s.gap;
+    s.contentH = y;              // 可滚动内容到此为止
     s.btnTop = y;
     y += s.btnH + s.pad / 2;
     s.clientH = y;
+    s.btnStripH = s.clientH - s.contentH;
 }
 
-// 一次算清所有行与客户端尺寸；绘制只按算好的坐标画，不再做任何测量
-void Rebuild(DiagWin& s)
+// ── 滚动 ──────────────────────────────────────────────────────────────
+struct ScrollGeom {
+    bool visible = false;
+    int  trackX = 0, trackTop = 0, trackH = 0;
+    int  thumbY = 0, thumbH = 0;
+};
+
+ScrollGeom ScrollGeometry(const DiagWin& s)
 {
+    ScrollGeom g;
+    const int h = s.viewH - s.btnStripH;      // 内容可见高度
+    if (s.maxScroll <= 0 || h <= 0 || s.sbW <= 0) return g;
+
+    g.visible  = true;
+    g.trackX   = s.contentW - s.sbW;
+    g.trackTop = 0;
+    g.trackH   = h;
+
+    int thumbH = h * h / (h + s.maxScroll);
+    const int minThumb = ScalePx(24, s.scale);
+    if (thumbH < minThumb) thumbH = minThumb;
+    if (thumbH > h) thumbH = h;
+
+    const int span = h - thumbH;              // 滑块可移动的像素范围
+    g.thumbH = thumbH;
+    g.thumbY = span > 0 ? span * s.scrollY / s.maxScroll : 0;
+    return g;
+}
+
+void ScrollTo(DiagWin& s, int y)
+{
+    if (s.maxScroll <= 0) return;
+    if (y < 0) y = 0;
+    if (y > s.maxScroll) y = s.maxScroll;
+    if (y == s.scrollY) return;
+    s.scrollY = y;
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+void ScrollBy(DiagWin& s, int dy) { ScrollTo(s, s.scrollY + dy); }
+
+// 窗口路径的排版：量非客户区 → 排内容 → 高度夹到工作区 → 摆按钮。
+// 内容比工作区高时**不截断**：窗口夹到工作区高度，按钮行钉在可见区底部，
+// 内容靠滚轮 / 方向键 / 右侧自绘滚动条滚动（旧实现会把按钮推到屏幕外点不到）。
+void LayoutButtons(DiagWin& s);   // 定义在下面
+
+void Relayout(DiagWin& s)
+{
+    if (!s.hwnd) return;
+
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(s.app ? s.app : s.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+
+    // 非客户区尺寸直接量真实窗口：AdjustWindowRectEx 不管滚动条，也不跟 DPI 走。
+    RECT wr = {}, cr = {};
+    GetWindowRect(s.hwnd, &wr);
+    GetClientRect(s.hwnd, &cr);
+    const int ncW = (wr.right - wr.left) - (cr.right - cr.left);
+    const int ncH = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+
+    const int workW = mi.rcWork.right - mi.rcWork.left;
+    const int workH = mi.rcWork.bottom - mi.rcWork.top;
+
+    // 宽度：理想 460；工作区窄就压缩，但不小于能读的水平
+    const int minW = ScalePx(240, s.scale);
+    int wantW = ScalePx(460, s.scale);
+    if (wantW > workW - ncW) wantW = workW - ncW;
+    if (wantW < minW) wantW = minW;
+    s.maxContentW = wantW;
+    s.sbW = ScalePx(5, s.scale);
+    if (s.sbW < 4) s.sbW = 4;
+
     HDC dc = GetDC(s.hwnd);
     if (!dc) return;
     BuildFonts(s);
     LayoutRows(s, dc);
     ReleaseDC(s.hwnd, dc);
+
+    int outerW = s.contentW + ncW;
+    int outerH = s.clientH + ncH;
+    if (outerH > workH) outerH = workH;
+
+    s.viewH = outerH - ncH;
+    if (s.viewH < 0) s.viewH = 0;
+    s.maxScroll = s.contentH - (s.viewH - s.btnStripH);
+    if (s.maxScroll < 0) s.maxScroll = 0;
+    if (s.scrollY > s.maxScroll) s.scrollY = s.maxScroll;
+    if (s.scrollY < 0) s.scrollY = 0;
+    s.btnTopView = s.viewH - s.btnStripH;
+
+    // 位置：贴卡片右侧，放不下就左侧，全程夹在工作区内
+    RECT card = {};
+    if (s.app) GetWindowRect(s.app, &card);
+    const int gap = ScalePx(12, s.scale);
+    int x = card.right + gap;
+    if (x + outerW > mi.rcWork.right) x = card.left - outerW - gap;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    int y = card.top;
+    if (y + outerH > mi.rcWork.bottom) y = mi.rcWork.bottom - outerH;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+
+    SetWindowPos(s.hwnd, nullptr, x, y, outerW, outerH, SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutButtons(s);
 }
 
 void LayoutButtons(DiagWin& s)
 {
     const int right = s.contentW - s.pad;
-    const int top = s.btnTop;
+    const int top = s.btnTopView;   // 钉在可见客户区底部：内容滚动时按钮不动
     auto move = [&](HWND h, int x) {
         if (h) MoveWindow(h, x, top, s.btnW, s.btnH, TRUE);
     };
     move(s.btnClose,   right - s.btnW);
     move(s.btnCopy,    right - s.btnW * 2 - ScalePx(10, s.scale));
     move(s.btnRefresh, right - s.btnW * 3 - ScalePx(20, s.scale));
-}
-
-void ApplyClientSize(DiagWin& s)
-{
-    RECT rc = { 0, 0, s.contentW, s.clientH };
-    DWORD style = (DWORD)GetWindowLongPtrW(s.hwnd, GWL_STYLE);
-    DWORD ex = (DWORD)GetWindowLongPtrW(s.hwnd, GWL_EXSTYLE);
-    AdjustWindowRectEx(&rc, style, FALSE, ex);
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-
-    // 贴着卡片放，放不下就挪到左边
-    RECT card = {};
-    GetWindowRect(s.app, &card);
-    MONITORINFO mi = {};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(MonitorFromWindow(s.app, MONITOR_DEFAULTTONEAREST), &mi);
-
-    const int gap = ScalePx(12, s.scale);
-    // 贴卡片右侧；右边放不下就放左侧；都不行就贴工作区左边缘。
-    // 全程夹在工作区内，绝不跨出屏幕。
-    int x = card.right + gap;
-    if (x + w > mi.rcWork.right) x = card.left - w - gap;
-    if (x < mi.rcWork.left)      x = mi.rcWork.left;
-    int y = card.top;
-    if (y + h > mi.rcWork.bottom) y = mi.rcWork.bottom - h;
-    if (y < mi.rcWork.top)        y = mi.rcWork.top;
-
-    SetWindowPos(s.hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 const wchar_t* SevW(Sev s)
@@ -405,6 +494,24 @@ void PaintContent(HDC mem, const DiagWin& s)
 }
 
 // 离屏渲染里的三个按钮：和窗口里的 owner-draw 长得一样
+// 自绘滚动条：贴客户区右边缘。行宽已经扣了 pad，不会压到文字。
+void PaintScrollIndicator(HDC dc, const DiagWin& s)
+{
+    const ScrollGeom g = ScrollGeometry(s);
+    if (!g.visible) return;
+
+    RECT track = { g.trackX, g.trackTop, g.trackX + s.sbW, g.trackTop + g.trackH };
+    HBRUSH tb = CreateSolidBrush(RGB(30, 32, 36));
+    FillRect(dc, &track, tb);
+    DeleteObject(tb);
+
+    RECT thumb = { g.trackX, g.trackTop + g.thumbY,
+                   g.trackX + s.sbW, g.trackTop + g.thumbY + g.thumbH };
+    HBRUSH hb = CreateSolidBrush(s.dragging ? RGB(120, 126, 136) : RGB(78, 82, 92));
+    FillRect(dc, &thumb, hb);
+    DeleteObject(hb);
+}
+
 void PaintStaticButtons(HDC dc, const DiagWin& s)
 {
     const int right = s.contentW - s.pad;
@@ -470,11 +577,7 @@ void UpdateBusyState(DiagWin& s)
 void Repaint(DiagWin& s, bool relayout)
 {
     if (!s.hwnd) return;
-    if (relayout) {
-        Rebuild(s);
-        LayoutButtons(s);
-        ApplyClientSize(s);
-    }
+    if (relayout) Relayout(s);
     UpdateBusyState(s);
     InvalidateRect(s.hwnd, nullptr, FALSE);
 }
@@ -512,7 +615,16 @@ LRESULT CALLBACK DiagProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             HGDIOBJ oldBmp = SelectObject(mem, bmp);
             FillRect(mem, &rc, s->bgBrush);
 
-            PaintContent(mem, *s);
+            // 内容区：夹在按钮行之上，按 scrollY 平移（按钮行是子窗口，不跟着滚）
+            const int contentViewH = rc.bottom - s->btnStripH;
+            if (contentViewH > 0) {
+                SaveDC(mem);
+                IntersectClipRect(mem, 0, 0, rc.right, contentViewH);
+                SetViewportOrgEx(mem, 0, -s->scrollY, nullptr);
+                PaintContent(mem, *s);
+                RestoreDC(mem, -1);
+            }
+            PaintScrollIndicator(mem, *s);
 
             BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, oldBmp);
@@ -525,6 +637,80 @@ LRESULT CALLBACK DiagProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case WM_DRAWITEM:
             PaintButton((DRAWITEMSTRUCT*)lp);
             return TRUE;
+
+        case WM_MOUSEWHEEL: {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            const int step = s->baseH * 3;
+            ScrollBy(*s, delta > 0 ? -step : step);
+            return 0;
+        }
+
+        case WM_KEYDOWN: {
+            const int page = s->viewH - s->btnStripH;
+            switch (wp) {
+            case VK_UP:    ScrollBy(*s, -s->baseH);   return 0;
+            case VK_DOWN:  ScrollBy(*s,  s->baseH);   return 0;
+            case VK_PRIOR: ScrollBy(*s, -page);       return 0;
+            case VK_NEXT:  ScrollBy(*s,  page);       return 0;
+            case VK_HOME:  ScrollTo(*s, 0);            return 0;
+            case VK_END:   ScrollTo(*s, s->maxScroll); return 0;
+            default: break;
+            }
+            break;
+        }
+
+        case WM_LBUTTONDOWN: {
+            const ScrollGeom g = ScrollGeometry(*s);
+            if (!g.visible) break;
+            const int mx = GET_X_LPARAM(lp);
+            const int my = GET_Y_LPARAM(lp);
+            if (mx < g.trackX || mx >= g.trackX + s->sbW) break;
+            if (my < g.trackTop || my >= g.trackTop + g.trackH) break;
+
+            const int thumbTop = g.trackTop + g.thumbY;
+            if (my >= thumbTop && my < thumbTop + g.thumbH) {
+                s->dragging = true;
+                s->dragStartY = my;
+                s->dragStartScroll = s->scrollY;
+                SetCapture(h);
+                InvalidateRect(h, nullptr, FALSE);
+            } else {
+                const int pageStep = g.trackH - g.thumbH;
+                ScrollBy(*s, my < thumbTop ? -pageStep : pageStep);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (!s->dragging) break;
+            const ScrollGeom g = ScrollGeometry(*s);
+            if (!g.visible) {
+                s->dragging = false;
+                ReleaseCapture();
+                break;
+            }
+            const int span = g.trackH - g.thumbH;
+            if (span > 0) {
+                const int dy = GET_Y_LPARAM(lp) - s->dragStartY;
+                ScrollTo(*s, s->dragStartScroll + dy * s->maxScroll / span);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP:
+            if (s->dragging) {
+                s->dragging = false;
+                ReleaseCapture();
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (s->dragging) {
+                s->dragging = false;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
 
         case WM_COMMAND: {
             const int id = LOWORD(wp);
@@ -671,9 +857,8 @@ void ShowDiagWindow(HWND appHwnd, const Diagnosis& d, uint64_t at)
             DwmSetWindowAttribute(h, 19, &dark, sizeof(dark));
     }
 
-    Rebuild(*s);
     CreateButtons(*s);
-    ApplyClientSize(*s);
+    Relayout(*s);
     UpdateBusyState(*s);
     ShowWindow(h, SW_SHOWNOACTIVATE);
     InvalidateRect(h, nullptr, FALSE);
