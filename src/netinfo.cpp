@@ -98,6 +98,8 @@ struct Adapter {
     ULONG        ifType = 0;
     std::wstring ipv4;
     std::wstring publicV6;
+    std::vector<std::wstring> gateways;   // 网关地址（指纹用）
+    std::vector<std::wstring> dns;        // DNS 服务器（指纹用）
 };
 
 bool LoadAdapters(std::vector<Adapter>& out, std::wstring& err)
@@ -134,6 +136,23 @@ bool LoadAdapters(std::vector<Adapter>& out, std::wstring& err)
         ad.ifType = a->IfType;
         ad.hasGateway = (a->FirstGatewayAddress != nullptr);
         ad.hasMac = (a->PhysicalAddressLength >= 6);
+
+        // 网关与 DNS 服务器：只进网络指纹，不参与任何判定。
+        // 同一个 TUN 换出口服务器时，网卡地址与路由 next hop 往往不变，
+        // 变的是推下来的网关 / DNS —— 不看这两项，「换服务器」触发不了自动刷新。
+        for (auto* ga = a->FirstGatewayAddress; ga; ga = ga->Next) {
+            if (!ga->Address.lpSockaddr) continue;
+            const std::wstring s = AddrToStr((SOCKADDR_INET*)ga->Address.lpSockaddr);
+            if (!s.empty()) ad.gateways.push_back(s);
+        }
+        for (auto* da = a->FirstDnsServerAddress; da; da = da->Next) {
+            if (!da->Address.lpSockaddr) continue;
+            const std::wstring s = AddrToStr((SOCKADDR_INET*)da->Address.lpSockaddr);
+            if (!s.empty()) ad.dns.push_back(s);
+        }
+        // 枚举顺序不保证稳定，排一下指纹才不会因为顺序抖动而误判「网络变了」
+        std::sort(ad.gateways.begin(), ad.gateways.end());
+        std::sort(ad.dns.begin(), ad.dns.end());
 
         for (auto* ua = a->FirstUnicastAddress; ua; ua = ua->Next) {
             auto* sa = (SOCKADDR_INET*)ua->Address.lpSockaddr;
@@ -254,16 +273,19 @@ bool CollectNetFacts(NetFacts& out)
         return false;
     }
 
-    // 网络指纹：所有 UP 网卡的地址 + 默认路由 + 代理设置。
-    // 不只看主网卡：VPN 服务器切换时 TUN 的本地地址/路由 next hop 通常会变，
-    // 只看主网卡会漏掉这种「出口换了但物理网卡没动」的情况。
+    // 网络指纹：所有 UP 网卡的地址 + 网关 + DNS + 默认路由 + 代理设置。
+    // 不只看主网卡：VPN 服务器切换时 TUN 的本地地址 / 路由 next hop 未必变，
+    // 但推下来的网关 / DNS 通常会变；只盯主网卡会漏掉「出口换了但物理网卡没动」。
     {
         std::vector<std::wstring> parts;
         for (const auto& a : ads) {
             if (!a.up || a.loopback) continue;
-            parts.push_back(std::to_wstring(a.if4) + L"|" + std::to_wstring(a.if6) + L"|" +
-                            a.friendly + L"|" + a.ipv4 + L"|" + a.publicV6 + L"|" +
-                            (a.hasGateway ? L"gw" : L"-"));
+            std::wstring part = std::to_wstring(a.if4) + L"|" + std::to_wstring(a.if6) + L"|" +
+                                a.friendly + L"|" + a.ipv4 + L"|" + a.publicV6 + L"|" +
+                                (a.hasGateway ? L"gw" : L"-");
+            for (const auto& g : a.gateways) part += L"|gw:" + g;
+            for (const auto& d : a.dns)      part += L"|dns:" + d;
+            parts.push_back(part);
         }
         std::sort(parts.begin(), parts.end());
         for (const auto& p : parts) { out.fingerprint += p; out.fingerprint += L'\n'; }

@@ -43,8 +43,18 @@ void ParseExpectedText(const std::wstring& text, std::wstring& country, std::wst
         if (t.empty()) return;
         std::wstring up;
         for (wchar_t c : t) up += (wchar_t)towupper(c);
-        const bool isAsn = (up[0] >= L'0' && up[0] <= L'9') ||
-                           (up.size() >= 2 && up[0] == L'A' && up[1] == L'S');
+
+        // ASN 必须是「纯数字」或「AS + 纯数字」。AS 后面必须跟数字 ——
+        // 否则国家码 AS（美属萨摩亚）会被当成 ASN，期望里填了它就永远「不符」。
+        auto digitsFrom = [&](size_t from) {
+            if (from >= up.size()) return false;
+            for (size_t i = from; i < up.size(); ++i)
+                if (up[i] < L'0' || up[i] > L'9') return false;
+            return true;
+        };
+        const bool isAsn = digitsFrom(0) ||
+                           (up.size() >= 3 && up[0] == L'A' && up[1] == L'S' &&
+                            digitsFrom(2));
         if (isAsn) {
             if (asn.empty()) asn = (up[0] >= L'0' && up[0] <= L'9') ? (L"AS" + up) : up;
         } else if (country.empty()) {

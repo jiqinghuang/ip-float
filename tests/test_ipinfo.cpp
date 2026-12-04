@@ -164,6 +164,38 @@ void TestExpectedText()
     ParseExpectedText(L"  ", c, a);
     CheckW(c, L"", "expected blank country");
     CheckW(a, L"", "expected blank asn");
+
+    // AS 后面必须跟数字：国家码 AS（美属萨摩亚）不能被当成 ASN
+    ParseExpectedText(L"AS", c, a);
+    CheckW(c, L"AS", "expected AS is a country code");
+    CheckW(a, L"", "expected AS is not an asn");
+
+    ParseExpectedText(L"AS1", c, a);
+    CheckW(c, L"", "expected AS1 is an asn: no country");
+    CheckW(a, L"AS1", "expected AS1 is an asn");
+
+    // 半吊子的 ASN（后面跟了非数字）宁可当国家码，也不要变成永远「不符」的 ASN
+    ParseExpectedText(L"AS20473X", c, a);
+    CheckW(c, L"AS20473X", "expected malformed asn falls back to country");
+    CheckW(a, L"", "expected malformed asn is not an asn");
+}
+
+void TestHostingGuess()
+{
+    // 免费数据源不给机房标记，只能按运营商名猜；命中也只是「疑似机房」
+    Check(OrgLooksLikeHosting(L"The Constant Company, LLC"), "hosting: vultr");
+    Check(OrgLooksLikeHosting(L"DigitalOcean, LLC"), "hosting: digitalocean");
+    Check(OrgLooksLikeHosting(L"Amazon.com, Inc."), "hosting: amazon");
+    Check(OrgLooksLikeHosting(L"Cloudflare, Inc."), "hosting: cloudflare");
+    Check(OrgLooksLikeHosting(L"Aliyun Computing Co."), "hosting: aliyun");
+    Check(OrgLooksLikeHosting(L"some datacenter ltd"), "hosting: datacenter keyword");
+    Check(OrgLooksLikeHosting(L"Hetzner Online GmbH"), "hosting: hetzner");
+
+    Check(!OrgLooksLikeHosting(L"China Unicom"), "hosting: 家宽 ISP 不算");
+    Check(!OrgLooksLikeHosting(L"Comcast Cable"), "hosting: 有线 ISP 不算");
+    Check(!OrgLooksLikeHosting(L""), "hosting: 空名不算");
+    // 「cloud」「server」这类太泛的词故意不放进表里
+    Check(!OrgLooksLikeHosting(L"Cloud Valley Telecom"), "hosting: 泛词不误判");
 }
 
 void TestTlsErrors()
@@ -234,6 +266,7 @@ int main()
     TestUtcOffset();
     TestTlsErrors();
     TestExpectedText();
+    TestHostingGuess();
     TestShortAsn();
     TestAgo();
     TestUrls();
