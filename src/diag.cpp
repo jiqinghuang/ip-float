@@ -478,7 +478,9 @@ bool ProbeExits(const IpInfo& base, ProbeInput& out,
     out = ProbeInput();
     out.expectedCountry = expectedCountry;
     out.expectedAsn = expectedAsn;
-    CollectNetFacts(out.facts);
+    // 采集失败也要把 factsOk 带走：否则 Diagnose 会把「没读到」当成
+    // 「没隧道、没代理」，直接给出「未发现泄漏」的假绿。
+    out.factsOk = CollectNetFacts(out.facts);
 
     const IpKind baseKind = ClassifyIp(base.ip);
     if (baseKind == IpKind::V4) {
@@ -571,6 +573,7 @@ bool RunDiag(const std::wstring& outPath, bool redact, DiagFailOn failOn,
 
     ProbeInput in;
     in.facts = facts;
+    in.factsOk = factsOk;
 
     std::string body;
     std::wstring herr;
@@ -666,6 +669,7 @@ bool RunDiag(const std::wstring& outPath, bool redact, DiagFailOn failOn,
     j += L"  \"summary\": \"" + JsonEsc(reported.summary) + L"\",\n";
     j += L"  \"evidence\": \"" + JsonEsc(reported.evidence) + L"\",\n";
     j += L"  \"redacted\": " + std::wstring(redact ? L"true" : L"false") + L",\n";
+    j += L"  \"factsOk\": " + std::wstring(factsOk ? L"true" : L"false") + L",\n";
     j += L"  \"exitV4\": \"" + JsonEsc(redact ? std::wstring(L"<IPv4>") : in.v4.ip) + L"\",\n";
     j += L"  \"exitV6\": \"" + JsonEsc(redact ? std::wstring(L"<IPv6>") : in.v6.ip) + L"\",\n";
     j += L"  \"v4TlsLenient\": " + std::wstring(in.v4.tlsLenient ? L"true" : L"false") + L",\n";

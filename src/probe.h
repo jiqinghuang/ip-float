@@ -9,7 +9,7 @@
 // 严重度。Skip 表示「没测/读不到」，它**不是**通过。
 enum class Sev { Ok, Warn, Bad, Skip };
 
-enum class LineId { Tunnel, V6Route, Proxy, ExitV4, ExitV6, V6Local, Asn, Expect, Tz, Dns };
+enum class LineId { Facts, Tunnel, V6Route, Proxy, ExitV4, ExitV6, V6Local, Asn, Expect, Tz, Dns };
 
 struct ProbeLine {
     LineId       id    = LineId::Tunnel;
@@ -38,6 +38,10 @@ struct ExitProbe {
 
 struct ProbeInput {
     NetFacts     facts;
+    // 本机网络事实是否采集成功。false 时隧道 / 路由 / 路径三项都无从判断 ——
+    // 既不能报「不适用」（空心点），也不能算通过；诊断会单独出一行
+    // 「本机网络：采集失败」，总判定不会是「未发现泄漏」。
+    bool         factsOk = true;
     ExitProbe    v4;
     ExitProbe    v6;
     bool         dnsChecked = false;

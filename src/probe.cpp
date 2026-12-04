@@ -128,9 +128,22 @@ Diagnosis Diagnose(const ProbeInput& in)
 
     const bool tunnelInUse = f.tunDefaultV4;
     const bool proxyInUse  = f.proxyEnabled;
+    // 事实采集失败时，隧道 / 路由 / 路径三项都无从判断：
+    // 说「不适用」会被画成空心点（等于冒充“不用查”），说「通过」更糟。
+    const bool factsOk = in.factsOk;
+    const std::wstring factsNote = f.err.empty()
+        ? std::wstring(L"读取网卡 / 路由 / 代理设置失败")
+        : f.err;
+
+    // ── 本机网络信息 ────────────────────────────────────────────────
+    if (!factsOk) {
+        Push(d, LineId::Facts, L"本机网络", L"采集失败", Sev::Bad, factsNote);
+    }
 
     // ── 隧道 ──────────────────────────────────────────────────────────
-    if (!tunnelInUse) {
+    if (!factsOk) {
+        Push(d, LineId::Tunnel, L"隧道", L"未知", Sev::Skip, factsNote);
+    } else if (!tunnelInUse) {
         Push(d, LineId::Tunnel, L"隧道",
              f.tunAdapter.empty() ? L"未使用" : L"存在但未接管",
              Sev::Skip,
@@ -144,7 +157,9 @@ Diagnosis Diagnose(const ProbeInput& in)
     }
 
     // ── IPv6 路由（这是最容易被忽略的泄漏面）──────────────────────────
-    if (!f.hasPublicV6 && !f.tunDefaultV6) {
+    if (!factsOk) {
+        Push(d, LineId::V6Route, L"IPv6 路由", L"未知", Sev::Skip, factsNote);
+    } else if (!f.hasPublicV6 && !f.tunDefaultV6) {
         Push(d, LineId::V6Route, L"IPv6 路由", L"本机无公网 IPv6", Sev::Skip,
              std::wstring(), /*na=*/true);
     } else if (!tunnelInUse && !proxyInUse) {
@@ -164,7 +179,9 @@ Diagnosis Diagnose(const ProbeInput& in)
     // ── 出口路径 ──────────────────────────────────────────────────────
     // 这一行回答的不是「系统代理开关是几」，而是「我现在靠什么出去、有几条路」。
     // 只报开关的话，四种组合里三种都是绿的，等于没有信息量。
-    {
+    if (!factsOk) {
+        Push(d, LineId::Proxy, L"出口路径", L"未知", Sev::Skip, factsNote);
+    } else {
         // PAC 配了就算走代理：AutoConfigURL 的优先级高于 ProxyEnable
         const bool proxyOn = f.proxyEnabled || f.pacConfigured;
         const std::wstring proxyDesc = f.pacConfigured ? std::wstring(L"PAC 脚本")
@@ -303,6 +320,9 @@ Diagnosis Diagnose(const ProbeInput& in)
     if (!v4.ok) {
         // 探测失败不等于有泄漏：卡片会报红，但结论不能冒充「发现问题」
         d.summary = L"出口探测失败，无法判断";
+    } else if (!factsOk) {
+        // 事实都没读到，「未发现泄漏」这句话没有任何依据
+        d.summary = L"本机网络信息采集失败，无法判断";
     } else if (d.verdict == Sev::Bad) {
         d.summary = L"发现泄漏或出口不一致";
     } else if (d.verdict == Sev::Warn) {
@@ -321,6 +341,10 @@ Diagnosis Diagnose(const ProbeInput& in)
             d.evidence += L"；本机有公网 IPv6 但未走隧道";
     } else {
         d.evidence = L"出口探测失败：" + v4.err;
+    }
+    if (!factsOk) {
+        d.evidence += (d.evidence.empty() ? std::wstring() : std::wstring(L"；")) +
+                      std::wstring(L"本机网络信息采集失败");
     }
 
     return d;

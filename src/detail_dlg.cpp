@@ -115,6 +115,7 @@ COLORREF SevCol(Sev s)
 int GroupOf(LineId id)
 {
     switch (id) {
+        case LineId::Facts:  return -1;
         case LineId::Tunnel:
         case LineId::V6Route:
         case LineId::Proxy:   return 0;
@@ -128,8 +129,11 @@ int GroupOf(LineId id)
 
 const wchar_t* GroupTitle(int g)
 {
-    return g == 0 ? L"隧道" : (g == 1 ? L"出口" : L"一致性");
+    return g < 0 ? L"本机" : (g == 0 ? L"隧道" : (g == 1 ? L"出口" : L"一致性"));
 }
+
+// 「还没有分组」的值不能用 -1：Facts 行的分组正好是 -1，会被当成已输出过。
+const int kNoGroup = -99;
 
 void FreeFonts(DiagWin& s)
 {
@@ -199,11 +203,11 @@ void LayoutRows(DiagWin& s, HDC dc)
     }
 
     // 分组
-    int curGroup = -1;
+    int curGroup = kNoGroup;
     for (const auto& l : s.diag.lines) {
         const int g = GroupOf(l.id);
         if (g != curGroup) {
-            if (curGroup != -1) y += ScalePx(6, s.scale);
+            if (curGroup != kNoGroup) y += ScalePx(6, s.scale);
             Row r;
             r.y = y; r.h = s.smallH; r.x = s.pad; r.w = W - s.pad * 2;
             r.font = s.small; r.color = kAccent; r.text = GroupTitle(g);
@@ -331,7 +335,7 @@ std::wstring BuildPlainText(const DiagWin& s)
     if (!s.diag.evidence.empty()) t += L"依据 " + s.diag.evidence + L"\n";
     t += L"\n";
 
-    int cur = -1;
+    int cur = kNoGroup;
     for (const auto& l : s.diag.lines) {
         const int g = GroupOf(l.id);
         if (g != cur) {

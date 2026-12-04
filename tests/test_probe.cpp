@@ -290,6 +290,44 @@ void TestNoProxyV6Direct()
     Check(b[2].na, "novpn: 路径 badge is hollow when nothing is configured");
 }
 
+// A-1：本机网络事实采集失败 —— 绝不能变成「未发现泄漏」的假绿
+void TestFactsFailed()
+{
+    printf("\n-- facts failed --\n");
+    ProbeInput in = Base();
+    in.factsOk = false;
+    in.facts.err = L"GetAdaptersAddresses 失败（111）";
+    Diagnosis d = Diagnose(in);
+
+    const ProbeLine* facts = d.Find(LineId::Facts);
+    Check(facts != nullptr, "facts: 多一行「本机网络」");
+    if (facts) {
+        CheckSev(facts->sev, Sev::Bad, "facts: 采集失败是 BAD");
+        CheckW(facts->value, L"采集失败", "facts: 值写明采集失败");
+        Check(facts->note.find(L"111") != std::wstring::npos, "facts: note 带出错误码");
+    }
+
+    // 隧道 / 路由 / 路径：没读到就是没读到，不能画成「不适用」的空心点
+    for (LineId id : { LineId::Tunnel, LineId::V6Route, LineId::Proxy }) {
+        const ProbeLine* l = d.Find(id);
+        Check(l != nullptr, "facts: 三项都还在");
+        if (l) {
+            CheckSev(l->sev, Sev::Skip, "facts: 三项都是 Skip");
+            Check(!l->na, "facts: 不能标成「不适用」（空心点）");
+            CheckW(l->value, L"未知", "facts: 值是「未知」");
+        }
+    }
+
+    CheckSev(d.verdict, Sev::Bad, "facts: 总判定不是 OK");
+    CheckW(d.summary, L"本机网络信息采集失败，无法判断", "facts: 结论不冒充未发现泄漏");
+    Check(d.evidence.find(L"采集失败") != std::wstring::npos, "facts: 依据里带上采集失败");
+
+    std::vector<Badge> b = BuildBadges(d);
+    Check(b.size() == 5, "facts: 仍是 5 个徽章");
+    Check(!b[0].na && !b[1].na && !b[2].na,
+          "facts: TUN/V6/路径 是实心灰（没测到）而不是空心");
+}
+
 void TestBadges()
 {
     printf("\n-- badges --\n");
@@ -327,6 +365,7 @@ int main()
     TestExpectation();
     TestNoProxyV6Direct();
     TestProbeFailed();
+    TestFactsFailed();
     TestBadges();
 
     if (g_failures == 0) {
