@@ -18,6 +18,7 @@ const wchar_t* kClass = L"ip-float-diag";
 const int ID_BTN_REFRESH = 2001;
 const int ID_BTN_COPY    = 2002;
 const int ID_BTN_CLOSE   = 2003;
+const int ID_BTN_COPY_REDACT = 2004;
 
 const COLORREF kBg     = RGB(38, 40, 45);
 const COLORREF kText   = RGB(232, 234, 237);
@@ -46,6 +47,7 @@ struct DiagWin {
     HWND app = nullptr;
     HWND btnRefresh = nullptr;
     HWND btnCopy = nullptr;
+    HWND btnCopyRedact = nullptr;
     HWND btnClose = nullptr;
 
     HFONT base = nullptr, small = nullptr, strong = nullptr;
@@ -54,6 +56,8 @@ struct DiagWin {
 
     float      scale = 1.0f;
     Diagnosis  diag;
+    Diagnosis  diagRedacted;          // 脱敏副本（「复制脱敏」用）
+    bool       hasRedacted = false;   // demo / 离屏渲染没有脱敏副本
     uint64_t   at = 0;
     bool       busy = false;
 
@@ -173,7 +177,7 @@ void LayoutRows(DiagWin& s, HDC dc)
     s.labelW   = ScalePx(92, s.scale);
     s.dotD     = ScalePx(7, s.scale);
     s.btnH     = ScalePx(30, s.scale);
-    s.btnW     = ScalePx(76, s.scale);
+    s.btnW     = ScalePx(84, s.scale);   // 四个按钮：刷新 / 复制 / 复制脱敏 / 关闭
     s.contentW = ScalePx(460, s.scale);
     // 工作区窄的时候压缩宽度（maxContentW 由 Relayout 按工作区算好）
     if (s.maxContentW > 0 && s.contentW > s.maxContentW) s.contentW = s.maxContentW;
@@ -393,16 +397,30 @@ void Relayout(DiagWin& s)
     LayoutButtons(s);
 }
 
+// 四个按钮的总宽超过可用宽度时按比例缩窄（窗口被夹窄时用）
+int ButtonWidth(const DiagWin& s)
+{
+    const int gap = ScalePx(10, s.scale);
+    const int avail = s.contentW - s.pad * 2;
+    int w = s.btnW;
+    if (avail > 0 && w * 4 + gap * 3 > avail) w = (avail - gap * 3) / 4;
+    const int minW = ScalePx(40, s.scale);
+    return w < minW ? minW : w;
+}
+
 void LayoutButtons(DiagWin& s)
 {
     const int right = s.contentW - s.pad;
     const int top = s.btnTopView;   // 钉在可见客户区底部：内容滚动时按钮不动
+    const int gap = ScalePx(10, s.scale);
+    const int w = ButtonWidth(s);
     auto move = [&](HWND h, int x) {
-        if (h) MoveWindow(h, x, top, s.btnW, s.btnH, TRUE);
+        if (h) MoveWindow(h, x, top, w, s.btnH, TRUE);
     };
-    move(s.btnClose,   right - s.btnW);
-    move(s.btnCopy,    right - s.btnW * 2 - ScalePx(10, s.scale));
-    move(s.btnRefresh, right - s.btnW * 3 - ScalePx(20, s.scale));
+    move(s.btnClose,      right - w);
+    move(s.btnCopy,       right - w * 2 - gap);
+    move(s.btnCopyRedact, right - w * 3 - gap * 2);
+    move(s.btnRefresh,    right - w * 4 - gap * 3);
 }
 
 const wchar_t* SevW(Sev s)
@@ -415,17 +433,23 @@ const wchar_t* SevW(Sev s)
     }
 }
 
-std::wstring BuildPlainText(const DiagWin& s)
+// redact = true 用脱敏副本（没有副本就退回原文 —— 只在 demo / 离屏渲染下会发生，
+// 那里的数据本来就是假的）。
+std::wstring BuildPlainText(const DiagWin& s, bool redact)
 {
+    const bool useRedacted = redact && s.hasRedacted;
+    const Diagnosis& d = useRedacted ? s.diagRedacted : s.diag;
+
     std::wstring t = L"ip-float 网络诊断\n";
+    if (useRedacted) t += L"已脱敏：IP / 网卡名 / 代理地址已替换为占位符\n";
     if (s.at) t += L"上次检测 " + LocalTimeString(s.at) + L"\n";
     t += L"\n";
-    t += L"结论 [" + std::wstring(SevW(s.diag.verdict)) + L"] " + s.diag.summary + L"\n";
-    if (!s.diag.evidence.empty()) t += L"依据 " + s.diag.evidence + L"\n";
+    t += L"结论 [" + std::wstring(SevW(d.verdict)) + L"] " + d.summary + L"\n";
+    if (!d.evidence.empty()) t += L"依据 " + d.evidence + L"\n";
     t += L"\n";
 
     int cur = kNoGroup;
-    for (const auto& l : s.diag.lines) {
+    for (const auto& l : d.lines) {
         const int g = GroupOf(l.id);
         if (g != cur) {
             t += std::wstring(L"── ") + GroupTitle(g) + L" ──\n";
@@ -516,12 +540,14 @@ void PaintStaticButtons(HDC dc, const DiagWin& s)
 {
     const int right = s.contentW - s.pad;
     const int gap = ScalePx(10, s.scale);
-    const wchar_t* labels[3] = { L"刷新", L"复制", L"关闭" };
-    const int xs[3] = { right - s.btnW * 3 - gap * 2,
-                        right - s.btnW * 2 - gap,
-                        right - s.btnW };
-    for (int i = 0; i < 3; ++i) {
-        RECT rc = { xs[i], s.btnTop, xs[i] + s.btnW, s.btnTop + s.btnH };
+    const int w = ButtonWidth(s);
+    const wchar_t* labels[4] = { L"刷新", L"复制", L"复制脱敏", L"关闭" };
+    const int xs[4] = { right - w * 4 - gap * 3,
+                        right - w * 3 - gap * 2,
+                        right - w * 2 - gap,
+                        right - w };
+    for (int i = 0; i < 4; ++i) {
+        RECT rc = { xs[i], s.btnTop, xs[i] + w, s.btnTop + s.btnH };
         HBRUSH bg = CreateSolidBrush(kBtnBg);
         FillRect(dc, &rc, bg);
         DeleteObject(bg);
@@ -562,9 +588,10 @@ void CreateButtons(DiagWin& s)
                                0, 0, 10, 10, s.hwnd, (HMENU)(INT_PTR)id,
                                GetModuleHandleW(nullptr), nullptr);
     };
-    s.btnRefresh = make(L"刷新", ID_BTN_REFRESH);
-    s.btnCopy    = make(L"复制", ID_BTN_COPY);
-    s.btnClose   = make(L"关闭", ID_BTN_CLOSE);
+    s.btnRefresh    = make(L"刷新", ID_BTN_REFRESH);
+    s.btnCopy       = make(L"复制", ID_BTN_COPY);
+    s.btnCopyRedact = make(L"复制脱敏", ID_BTN_COPY_REDACT);
+    s.btnClose      = make(L"关闭", ID_BTN_CLOSE);
     LayoutButtons(s);
 }
 
@@ -717,7 +744,9 @@ LRESULT CALLBACK DiagProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (id == ID_BTN_REFRESH) {
                 if (s->app) PostMessageW(s->app, WM_DIAG_REFRESH, 0, 0);
             } else if (id == ID_BTN_COPY) {
-                CopyToClipboard(h, BuildPlainText(*s));
+                CopyToClipboard(h, BuildPlainText(*s, /*redact=*/false));
+            } else if (id == ID_BTN_COPY_REDACT) {
+                CopyToClipboard(h, BuildPlainText(*s, /*redact=*/true));
             } else if (id == ID_BTN_CLOSE) {
                 DestroyWindow(h);
             }
@@ -809,10 +838,11 @@ void RegisterClassOnce()
 
 } // namespace
 
-void ShowDiagWindow(HWND appHwnd, const Diagnosis& d, uint64_t at)
+void ShowDiagWindow(HWND appHwnd, const Diagnosis& d, uint64_t at,
+                    const Diagnosis* redacted)
 {
     if (g_win) {
-        UpdateDiagWindow(d, at);
+        UpdateDiagWindow(d, at, redacted);
         SetForegroundWindow(g_win->hwnd);
         return;
     }
@@ -823,6 +853,10 @@ void ShowDiagWindow(HWND appHwnd, const Diagnosis& d, uint64_t at)
     s->app = appHwnd;
     s->diag = d;
     s->at = at;
+    if (redacted) {
+        s->diagRedacted = *redacted;
+        s->hasRedacted = true;
+    }
     s->bgBrush = CreateSolidBrush(kBg);
 
     HMONITOR mon = MonitorFromWindow(appHwnd, MONITOR_DEFAULTTONEAREST);
@@ -864,11 +898,16 @@ void ShowDiagWindow(HWND appHwnd, const Diagnosis& d, uint64_t at)
     InvalidateRect(h, nullptr, FALSE);
 }
 
-void UpdateDiagWindow(const Diagnosis& d, uint64_t at)
+void UpdateDiagWindow(const Diagnosis& d, uint64_t at, const Diagnosis* redacted)
 {
     if (!g_win) return;
     g_win->diag = d;
     g_win->at = at;
+    g_win->hasRedacted = false;
+    if (redacted) {
+        g_win->diagRedacted = *redacted;
+        g_win->hasRedacted = true;
+    }
     g_win->busy = false;
     Repaint(*g_win, true);
 }

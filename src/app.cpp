@@ -84,7 +84,9 @@ struct FetchResult {
 struct DiagResult {
     std::vector<Badge> badges;          // 卡片第三行
     Sev                verdict = Sev::Skip;
+    bool               inconclusive = false;   // 关键探测失败，结论无从判断
     Diagnosis          diag;            // 诊断窗口用的完整报告
+    Diagnosis          diagRedacted;   // 同一份报告的脱敏副本（「复制脱敏」用）
 };
 
 struct App {
@@ -111,6 +113,8 @@ struct App {
     std::vector<Badge> badges;
     Sev          verdict = Sev::Skip;
     Diagnosis    diag;
+    Diagnosis    diagRedacted;          // 脱敏副本，和 diag 同一轮产生
+    bool         inconclusive = false;  // 关键探测失败：圆点 / tooltip 都不能显示成通过
     uint64_t     diagAt = 0;
     bool         pendingPanelOpen = false;   // 等第一轮数据到了再开面板，避免空窗口闪跳
 
@@ -133,14 +137,14 @@ struct App {
 
 App* g_app = nullptr;
 
-const wchar_t* VerdictText(Sev s)
+// tooltip 的判定文字：有真问题时报问题，关键探测失败时报「未测」——
+// 以前探测失败会落到「问题」，把「网络抽风」说成「有泄漏」。
+std::wstring VerdictTip(const App& app)
 {
-    switch (s) {
-        case Sev::Ok:   return L"正常";
-        case Sev::Warn: return L"注意";
-        case Sev::Bad:  return L"问题";
-        default:        return L"未测";
-    }
+    if (app.verdict == Sev::Bad)  return L"问题";
+    if (app.verdict == Sev::Warn) return L"注意";
+    if (app.inconclusive)         return L"未测";
+    return app.verdict == Sev::Ok ? L"正常" : L"未测";
 }
 
 std::wstring TrayTip(const App& app)
@@ -152,7 +156,7 @@ std::wstring TrayTip(const App& app)
 
     std::wstring tip = L"ip-float — " + app.info.ip;
     if (!app.info.asn.empty()) tip += L" · " + app.info.asn;
-    if (!app.badges.empty()) tip += L" · " + std::wstring(VerdictText(app.verdict));
+    if (!app.badges.empty()) tip += L" · " + VerdictTip(app);
     if (app.lastError) tip += L" · 刷新失败";
     return tip;
 }
@@ -162,32 +166,11 @@ void UpdateTrayTip(App& app)
     TraySetTip(app.tray, TrayTip(app));
 }
 
-bool FetchNow(const std::vector<std::wstring>& sources, IpInfo& out,
-              std::wstring& err, std::wstring& errFull)
-{
-    std::wstring lastErr = L"没有可用数据源";
-    std::wstring allErr;
-    for (const std::wstring& url : sources) {
-        std::string body;
-        std::wstring e;
-        if (HttpGet(url, body, e)) {
-            if (ParseIpInfo(body, url, out, e)) return true;
-        }
-        lastErr = e;
-        // 把每个源的失败都留下：只显示最后一个的话，ipinfo 429 + 兜底 403 时
-        // 用户会以为是自己的出口被封，看不到主源限流的真实原因。
-        allErr += (allErr.empty() ? L"" : L"；") + SourceHost(url) + L"：" + e;
-    }
-    err = lastErr;
-    errFull = allErr.empty() ? lastErr : allErr;
-    return false;
-}
-
 unsigned __stdcall FetchThread(void* param)
 {
     std::unique_ptr<FetchJob> job((FetchJob*)param);
     auto* result = new FetchResult();
-    result->ok = FetchNow(job->sources, result->info, result->err, result->errFull);
+    result->ok = FetchIpInfo(job->sources, result->info, result->err, result->errFull);
 
     // 先发 IP：卡片不用等后面的 v6/DNS 探测。这里必须拷贝一份 info，
     // 因为消息一旦投递，接收方会在 UI 线程 delete result。
@@ -207,7 +190,11 @@ unsigned __stdcall FetchThread(void* param)
     auto* diagResult = new DiagResult();
     diagResult->badges = BuildBadges(diag);
     diagResult->verdict = diag.verdict;
+    diagResult->inconclusive = diag.inconclusive;
     diagResult->diag = diag;
+    // 脱敏副本在这里算好：诊断面板的「复制脱敏」直接用，不用等用户点的时候再猜
+    diagResult->diagRedacted = diag;
+    RedactDiagnosis(diagResult->diagRedacted, in, in.facts);
 
     if (!PostMessageW(job->hwnd, WM_APP_DIAGNOSED, 0, (LPARAM)diagResult)) {
         delete diagResult;
@@ -215,16 +202,18 @@ unsigned __stdcall FetchThread(void* param)
     return 0;
 }
 
-void StartFetch(App& app, bool force = false)
+// 返回「是否真的发起了一次抓取」：demo 模式、线程建不出来时返回 false，
+// 调用方据此把「检测中…」收回去（否则 demo 下刷新按钮会永久灰着）。
+bool StartFetch(App& app, bool force = false)
 {
-    if (app.opt.demo) return;
+    if (app.opt.demo) return false;
 
     if (app.busy.exchange(true)) {
         // 正在抓取就记账，抓完再补一次；否则“改间隔立即刷新”会被静默吃掉。
         // force 也要记住：期间点过刷新，补的那次仍应绕过 v6 缓存。
         app.fetchPending = true;
         app.fetchPendingForce = app.fetchPendingForce || force;
-        return;
+        return true;   // 记了账也算：抓完会补一轮
     }
 
     auto* job = new FetchJob();
@@ -238,10 +227,11 @@ void StartFetch(App& app, bool force = false)
     HANDLE t = (HANDLE)_beginthreadex(nullptr, 0, FetchThread, job, 0, nullptr);
     if (t) {
         CloseHandle(t);
-    } else {
-        delete job;
-        app.busy.store(false);
+        return true;
     }
+    delete job;
+    app.busy.store(false);
+    return false;
 }
 
 // 诊断窗口只负责显示；数据来自与卡片同一轮的抓取，所以不需要额外请求
@@ -249,14 +239,14 @@ void PersistConfig(App& app);   // 定义在后面
 
 void OpenDiagWindow(App& app)
 {
-    ShowDiagWindow(app.hwnd, app.diag, app.diagAt);
+    ShowDiagWindow(app.hwnd, app.diag, app.diagAt, &app.diagRedacted);
     if (!app.cfg.panelOpen) {
         app.cfg.panelOpen = true;
         PersistConfig(app);
     }
     // 窗口先显示上次结果，同时后台跑一轮新的
     SetDiagBusy(true);
-    StartFetch(app, /*force=*/true);
+    if (!StartFetch(app, /*force=*/true)) SetDiagBusy(false);
 }
 
 void PersistConfig(App& app)
@@ -362,7 +352,9 @@ void SetInterval(App& app, int minutes)
     app.cfg.intervalMinutes = minutes;
     PersistConfig(app);
     ResetRefreshTimer(app);
-    StartFetch(app, /*force=*/true);   // 正在抓取时会记账，抓完自动补一次
+    // 暂停时只改设置，不顺手抓一次：暂停的语义就是「别自动联网」，
+    // 恢复刷新时会立刻抓一轮。
+    if (!app.paused) StartFetch(app, /*force=*/true);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -424,10 +416,12 @@ void Paint(App& app)
         t.badges = app.badges;
         // 总判定覆盖圆点：有徽章时以诊断结论为准（抓取失败时保留原来的错误提示）
         if (!app.badges.empty() && !app.lastError) {
+            // 关键探测失败（inconclusive）不能画成绿的「通过」：
+            // 灰点 = 没测到，和徽章的实心灰是同一套语义。
             t.dot = app.verdict == Sev::Bad  ? DotState::Bad
                   : app.verdict == Sev::Warn ? DotState::Warn
-                  : app.verdict == Sev::Ok   ? DotState::Ok
-                                             : DotState::Idle;
+                  : (app.verdict == Sev::Ok && !app.inconclusive) ? DotState::Ok
+                                                                   : DotState::Idle;
         }
         DrawCard(g, m, t, false);
     }
@@ -547,7 +541,10 @@ void ShowSettings(App& app)
     ApplyTopMost(app);
     ApplyAlpha(app);
     ResetRefreshTimer(app);
-    if (intervalChanged || expectChanged) StartFetch(app, /*force=*/true);
+    if (intervalChanged || expectChanged) {
+        // 暂停时只落配置，不顺手抓一次
+        if (!app.paused) StartFetch(app, /*force=*/true);
+    }
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -581,7 +578,9 @@ void AppOnDiagnosed(App& app, DiagResult* r)
     if (r) {
         app.badges = r->badges;
         app.verdict = r->verdict;
+        app.inconclusive = r->inconclusive;
         app.diag = r->diag;
+        app.diagRedacted = r->diagRedacted;
         app.diagAt = NowFileTime();
         delete r;
     }
@@ -597,11 +596,11 @@ void AppOnDiagnosed(App& app, DiagResult* r)
     InvalidateRect(app.hwnd, nullptr, FALSE);
 
     if (DiagWindowOpen()) {
-        UpdateDiagWindow(app.diag, app.diagAt);
+        UpdateDiagWindow(app.diag, app.diagAt, &app.diagRedacted);
     } else if (app.pendingPanelOpen) {
         // 上次退出时面板是开着的：等诊断数据齐了再一次性开正确尺寸
         app.pendingPanelOpen = false;
-        ShowDiagWindow(app.hwnd, app.diag, app.diagAt);
+        ShowDiagWindow(app.hwnd, app.diag, app.diagAt, &app.diagRedacted);
     }
 
     // 截图必须等诊断也完成，否则第三行还是上一轮的徽章。
@@ -701,7 +700,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DIAG_REFRESH:
         SetDiagBusy(true);
-        StartFetch(*app, /*force=*/true);
+        if (!StartFetch(*app, /*force=*/true)) SetDiagBusy(false);
         return 0;
 
     case WM_DIAG_CLOSED:

@@ -11,10 +11,13 @@ const UINT WM_DIAG_REFRESH = WM_APP + 10;   // 用户点了「刷新」
 const UINT WM_DIAG_CLOSED  = WM_APP + 11;   // 用户把窗口关掉了（主窗口据此写 panelOpen=0）
 
 // 打开或复用窗口。第一次打开时立刻显示传入的结果（可能是上一次的），不等网络。
-void ShowDiagWindow(HWND appHwnd, const Diagnosis& d, uint64_t at);
+// redacted 是同一份报告的脱敏副本（「复制脱敏」用）；可以不传（demo / 离屏渲染）。
+void ShowDiagWindow(HWND appHwnd, const Diagnosis& d, uint64_t at,
+                    const Diagnosis* redacted = nullptr);
 
 // 结果回来了。窗口没开就什么都不做。
-void UpdateDiagWindow(const Diagnosis& d, uint64_t at);
+void UpdateDiagWindow(const Diagnosis& d, uint64_t at,
+                      const Diagnosis* redacted = nullptr);
 
 // 探测进行中：按钮变灰、底部显示「检测中…」
 void SetDiagBusy(bool busy);
