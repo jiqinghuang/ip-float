@@ -47,7 +47,7 @@
 
 网络变化（VPN 连上/断开、切 Wi-Fi、睡眠唤醒）会在 30 秒内自动触发一次刷新，不必等满刷新间隔。
 
-**网络诊断窗口**：把第三行那五个徽章摊开，逐行给出**依据**（「IPv6 出口 与 IPv4 同源 2001:db8:… （同为 AS20473）」），带刷新 / 复制 / 关闭；关掉后下次启动不会自动再打开，开着则记住。数据来自卡片同一轮抓取；v6 出口会额外发一两次短请求，DNS 解析器那次是本地查询。
+**网络诊断窗口**：把第三行那五个徽章摊开，逐行给出**依据**（「IPv6 出口 与 IPv4 同源 2001:db8:… （同为 AS20473）」），带刷新 / 复制 / 复制脱敏 / 关闭；关掉后下次启动不会自动再打开，开着则记住。数据来自卡片同一轮抓取；v6 出口会额外发一两次短请求，DNS 解析器那次是本地查询。配置了系统代理 / PAC 时还会多探一次 **v4 直连**，把「走代理的路」和「不走代理的路」摊开。
 **托盘图标**：双击显示/隐藏；右键菜单同上，额外多一项「隐藏卡片 / 显示卡片」；tooltip 显示当前 IP、ASN 与判定（正常/注意/问题/未测），卡片隐藏时也能看到状态。
 **设置窗口**：刷新间隔（1–1440 分钟）、不透明度（0–100）、期望出口（国家码 / ASN）、总在最前、开机自启（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）、忽略时区不一致。
 
@@ -91,7 +91,7 @@ ip-float.exe --ini D:\tmp\ip-float.ini           # 固定用某份配置
 ip-float.exe --render out\card.png --render-scale 2   # 离屏渲染卡片（不联网、不建窗、不读写配置）
 ip-float.exe --diag out\diag.txt                      # 出口体检报告（.txt + .json），不建窗口
 ip-float.exe --diag out\diag.txt --redact             # 脱敏报告：IP / 网卡 / 代理地址换成占位符
-ip-float.exe --diag out\diag.txt --fail-on warn       # 判定 WARN/BAD 时退出码 2（CI 用）
+ip-float.exe --diag out\diag.txt --fail-on warn       # 判定 WARN/BAD 时退出码 2，探测失败无法判断时 3（CI 用）
 ip-float.exe --render-dlg out\diag.png --render-scale 2  # 离屏渲染诊断面板（演示数据）
 ip-float.exe --demo --shot out\card-screen.png        # 屏幕抓图 smoke test（演示数据）
 ip-float.exe --demo --shot-dlg out\dlg.png            # 设置窗口抓图
@@ -101,10 +101,14 @@ ip-float.exe --demo --shot-dlg out\dlg.png            # 设置窗口抓图
   同时写 `card.png.json`（width/height/scale/cornerRadius/colors）和 `card.png.log`。
   `--render-scale 2` 是 2x（680×160），默认也是 2。
 * `--diag` 跑的是诊断窗口那套判定的同一个 `Diagnose()`：本机事实、v4/v6 出口、时区一致性、
-  DNS 解析器。适合丢给 CI 或贴进 issue，但报告默认含本机 IP / 公网 IPv6 / 网卡名 / 代理地址，
-  **公开贴出前请加 `--redact`**；`--fail-on bad|warn` 让 CI 能直接用退出码判定。
+  DNS 解析器。它**读配置**（数据源、期望出口、忽略时区），所以和 GUI 的结论一致；但**绝不写回**。
+  适合丢给 CI 或贴进 issue，不过报告默认含本机 IP / 公网 IPv6 / 网卡名 / 代理地址，
+  **公开贴出前请加 `--redact`**（诊断窗口里对应「复制脱敏」按钮）。
+  `--fail-on bad|warn` 让 CI 能直接用退出码判定：**2 = 判定命中**（真发现问题），
+  **3 = 关键探测失败、结论无从判断**（网络抽风，不该和泄漏混为一谈）；不给 `--fail-on` 时一律 0。
   **需要多久就等多久**（v4 出口 + v6 出口 + 解析器归属），
   失败项会在报告里写明原因，不会假装通过；v6 远端回显不可用时会另列「本机 IPv6」并标注它不是远端出口。
+  JSON sidecar 除原有字段外还有 `factsOk` / `inconclusive` / `v4DirectChecked` / `exitV4Direct`。
 * `--shot` 走真实的卡片窗口，默认用演示数据（不联网）；只有同时给 `--source` 才取真实数据。
   `--shot-dlg` 只拍设置窗口，永远用演示数据、不联网。
 * 这几种自检都**只读配置、不写回**（不会改你的位置/间隔/数据源）；也都不受单实例限制。
@@ -140,6 +144,7 @@ tests/
   test_probe.cpp    诊断判定 / 徽章 / 期望出口 / 时区开关 / 采集失败单测
   test_config.cpp   配置读写往返（期望出口 / 忽略时区）
   test_netinfo.cpp  隧道网卡判定（多网卡 / 虚拟交换机 / 拨号不误判）
+  test_diag.cpp     脱敏不变量（报告里不残留敏感原值）+ FetchIpInfo / RunDiag 边界
 ```
 
 设计边界：纯逻辑（JSON、卡片文案、时间格式化、`Diagnose`）不碰窗口；I/O（HTTP、配置）不碰 UI；
@@ -171,15 +176,16 @@ pwsh -File src\build.ps1 -Sign            # 编译 + 签名
 ```
 
 * **默认不签名**：构建不应该有“创建根证书”这种副作用；签名是显式步骤。
-* `-Test` 会编译并运行四套单测：`tests\test_ipinfo.cpp`（JSON 转义/代理对/嵌套字段、ipinfo/ipwho.is 解析、
-  `ShortAsn`、`Ago`、URL host、地址族、TLS 错误码）、`tests\test_probe.cpp`（TUN/V6/路径/时区/DNS 判定、徽章、期望出口、忽略时区、
-  本机事实采集失败）、`tests\test_config.cpp`（配置读写往返）和 `tests\test_netinfo.cpp`（隧道网卡判定）。
+* `-Test` 会编译并运行五套单测：`tests\test_ipinfo.cpp`（JSON 转义/代理对/嵌套字段、ipinfo/ipwho.is 解析、
+  `ShortAsn`、`Ago`、URL host、地址族、TLS 错误码、期望出口文本、机房启发式）、`tests\test_probe.cpp`（TUN/V6/路径/时区/DNS 判定、徽章、期望出口、忽略时区、
+  本机事实采集失败、v4 直连）、`tests\test_config.cpp`（配置读写往返、只读配置解析）、
+  `tests\test_netinfo.cpp`（隧道网卡判定）和 `tests\test_diag.cpp`（脱敏不变量）。
 * 版本号在 `src/version.h`（代码 / User-Agent）；`src/app.rc` 的 `VERSIONINFO` 和
   `src/app.manifest` 的 `assemblyIdentity` 里还有两份字面版本号。`build.ps1` 编译前会检查三处一致。
   exe 带 manifest（PerMonitorV2、asInvoker、longPathAware）。
 * 构建开了 `-Wall -Wextra`，**应当零警告**；发布/CI 建议加 `-Werror`。
 * 发版：改好三处版本号后打 tag 并 push（例如 `git tag v3.4.0 && git push origin v3.4.0`），
-  GitHub Actions 会校验 tag 与 `version.h` 一致、构建、跑四套单测，并把 exe + SHA256SUMS.txt 上传到对应的 Release。
+  GitHub Actions 会校验 tag 与 `version.h` 一致、构建、跑五套单测，并把 exe + SHA256SUMS.txt 上传到对应的 Release。
   tag 和版本不一致会直接失败，不会发出“版本号对不上”的包。
 
 ## 「打开文件 - 安全警告」/「Windows 已保护你的电脑」弹窗
@@ -312,13 +318,27 @@ python .site-assets\validate.py --site-root ..\jiqinghuang.github.io
   Hyper-V / VMware 的 vEthernet 不会被当成隧道；反过来，带 MAC 又认不出名字的客户端
   （比如 ZeroTier）会被当成直连 —— 只影响「隧道」那一行的措辞，不会误报泄漏。
 * **诊断窗口内容比工作区高时不截断**（高 DPI + 小屏会碰到）：窗口夹到工作区高度，
-  底部三个按钮钉在可见区，内容用滚轮 / 方向键 / 右侧滚动条滚动。
+  底部按钮钉在可见区，内容用滚轮 / 方向键 / 右侧滚动条滚动。
+* **探测失败不会被算成「发现问题」**：v4 出口探不到 / 本机事实读不到时，结论是「无法判断」，
+  卡片圆点变灰、托盘 tooltip 显示「未测」，`--fail-on` 给退出码 3 而不是 2 ——
+  CI 能区分「真泄漏」和「网络抽风」。
+* **v4 直连只在配置了系统代理 / PAC 时才探**：主数据源是走代理拿的，不走代理的 v4 程序
+  从另一条路出去，两者不同就是一类泄漏（诊断里是「v4 直连：与代理出口不同」）。
+  没开代理时两条路本来就是同一条，不多发请求。
+* **网络指纹现在含网关与 DNS 服务器**，所以同一个 TUN 换出口服务器（推下来的网关 / DNS 变了）
+  也能触发自动刷新。但**如果换服务器后 TUN 的地址、网关、DNS 全都没变**，指纹就识别不到 ——
+  这种情况只能等下一个刷新间隔，或手动「立即刷新」。
+* **「归属」那一行的「疑似机房」是按运营商名猜的**：免费数据源都不给机房 / 代理标记
+  （ipwho.is 免费档明确不含 Security data），所以命中也只是启发式，不参与任何判定。
+* **期望出口的国家口径**：填国家码（`JP`）时，如果数据源只给了国家全名（`Japan`），
+  那一行会写「无法核对」而不是「不符」——填全名或换数据源即可。
 * 走 Windows **schannel**（WinHTTP）。如果网络里有中间人/企业代理导致证书校验失败，
   会看到 `12175/12182/12185` 之类的错误码 —— 这类环境需要换用 OpenSSL 栈的客户端。
 * 每 N 分钟会向 ipinfo.io / ipwho.is 发一次请求，等于把出口 IP 报给第三方；介意就调大间隔或换自建源。
 * **IP 回显默认严格校验证书**；只有证书类错误时才降级重试一次，并在诊断里标「TLS 证书未验证」。普通数据源（ipinfo/ipwho）始终严格校验。
 * **主数据源返回 IPv6 时**，卡片正常显示该地址，诊断会单独补探 IPv4 出口；如果网络只有 IPv6，IPv4 那一行会显示探测失败，这是模型限制而不是泄漏。
-* v6 出口成功结果缓存 10 分钟、失败缓存 2 分钟；“立即刷新”/诊断里的“刷新”会强制绕过缓存。
+* v6 出口成功结果缓存 10 分钟、失败缓存 2 分钟；“立即刷新”/诊断里的“刷新”会强制绕过缓存，
+  同时绕过系统 DNS 缓存（否则切换 VPN 后「DNS」那一行会继续显示旧解析器，只能干等 TTL）。
 * exe 是**自签名**的：证书放在本机 `CurrentUser\Root`，**只对这个账户有效**。
   换机器 / 换用户后弹窗会回来 —— 用 `pwsh -File src\sign.ps1 -ExportCer` 导出 `.cer`，
   在那台机器上双击安装到「当前用户 → 受信任的根证书颁发机构」即可。
