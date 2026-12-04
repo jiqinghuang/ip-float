@@ -137,8 +137,9 @@ src/
   app.manifest      asInvoker + PerMonitorV2 + longPathAware
 tests/
   test_ipinfo.cpp   纯解析 / 卡片文案 / 时间 / URL 单测
-  test_probe.cpp    诊断判定 / 徽章 / 期望出口 / 时区开关单测
+  test_probe.cpp    诊断判定 / 徽章 / 期望出口 / 时区开关 / 采集失败单测
   test_config.cpp   配置读写往返（期望出口 / 忽略时区）
+  test_netinfo.cpp  隧道网卡判定（多网卡 / 虚拟交换机 / 拨号不误判）
 ```
 
 设计边界：纯逻辑（JSON、卡片文案、时间格式化、`Diagnose`）不碰窗口；I/O（HTTP、配置）不碰 UI；
@@ -170,15 +171,15 @@ pwsh -File src\build.ps1 -Sign            # 编译 + 签名
 ```
 
 * **默认不签名**：构建不应该有“创建根证书”这种副作用；签名是显式步骤。
-* `-Test` 会编译并运行三套单测：`tests\test_ipinfo.cpp`（JSON 转义/代理对/嵌套字段、ipinfo/ipwho.is 解析、
-  `ShortAsn`、`Ago`、URL host、地址族、TLS 错误码）、`tests\test_probe.cpp`（TUN/V6/路径/时区/DNS 判定、徽章、期望出口、忽略时区）
-  和 `tests\test_config.cpp`（配置读写往返）。
+* `-Test` 会编译并运行四套单测：`tests\test_ipinfo.cpp`（JSON 转义/代理对/嵌套字段、ipinfo/ipwho.is 解析、
+  `ShortAsn`、`Ago`、URL host、地址族、TLS 错误码）、`tests\test_probe.cpp`（TUN/V6/路径/时区/DNS 判定、徽章、期望出口、忽略时区、
+  本机事实采集失败）、`tests\test_config.cpp`（配置读写往返）和 `tests\test_netinfo.cpp`（隧道网卡判定）。
 * 版本号在 `src/version.h`（代码 / User-Agent）；`src/app.rc` 的 `VERSIONINFO` 和
   `src/app.manifest` 的 `assemblyIdentity` 里还有两份字面版本号。`build.ps1` 编译前会检查三处一致。
   exe 带 manifest（PerMonitorV2、asInvoker、longPathAware）。
 * 构建开了 `-Wall -Wextra`，**应当零警告**；发布/CI 建议加 `-Werror`。
 * 发版：改好三处版本号后打 tag 并 push（例如 `git tag v3.4.0 && git push origin v3.4.0`），
-  GitHub Actions 会校验 tag 与 `version.h` 一致、构建、跑三套单测，并把 exe + SHA256SUMS.txt 上传到对应的 Release。
+  GitHub Actions 会校验 tag 与 `version.h` 一致、构建、跑四套单测，并把 exe + SHA256SUMS.txt 上传到对应的 Release。
   tag 和版本不一致会直接失败，不会发出“版本号对不上”的包。
 
 ## 「打开文件 - 安全警告」/「Windows 已保护你的电脑」弹窗
@@ -303,6 +304,15 @@ python .site-assets\validate.py --site-root ..\jiqinghuang.github.io
   如果持续出现，那是你本地解析器真的不给 `whoami.akamai.net` 这条记录，不是隧道的问题。
 * 徽章的灰点分两种：**空心 ○ = 当前配置下不适用**（比如没开隧道时问「隧道接管了吗」），
   **实心灰 ● = 测了但没测到**。两者绝不能混为一谈，否则健康状态看起来像探测失败。
+* **本机网络事实采集失败时不会给假绿**：网卡枚举失败（`GetAdaptersAddresses` 连续溢出等）时，
+  诊断会多一行「本机网络：采集失败」，隧道 / IPv6 路由 / 出口路径三项变成实心灰「未知」，
+  总判定不再是「未发现泄漏」。`--diag` 的 JSON 里对应 `"factsOk": false`。
+* **隧道判定看的是「默认路由落在的那块网卡是不是隧道/虚拟网卡」**（类型 131/53、名字命中
+  wintun / sing-box / clash / wireguard 等、没有 MAC 且不是 PPP/蜂窝）。所以多网卡机器上第二块物理网卡、
+  Hyper-V / VMware 的 vEthernet 不会被当成隧道；反过来，带 MAC 又认不出名字的客户端
+  （比如 ZeroTier）会被当成直连 —— 只影响「隧道」那一行的措辞，不会误报泄漏。
+* **诊断窗口内容比工作区高时不截断**（高 DPI + 小屏会碰到）：窗口夹到工作区高度，
+  底部三个按钮钉在可见区，内容用滚轮 / 方向键 / 右侧滚动条滚动。
 * 走 Windows **schannel**（WinHTTP）。如果网络里有中间人/企业代理导致证书校验失败，
   会看到 `12175/12182/12185` 之类的错误码 —— 这类环境需要换用 OpenSSL 栈的客户端。
 * 每 N 分钟会向 ipinfo.io / ipwho.is 发一次请求，等于把出口 IP 报给第三方；介意就调大间隔或换自建源。
