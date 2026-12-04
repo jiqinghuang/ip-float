@@ -11,7 +11,7 @@ int Rank(Sev s)
         case Sev::Bad:  return 3;
         case Sev::Warn: return 2;
         case Sev::Ok:   return 1;
-        default:        return 0;   // Skip 不参与总判定
+        default:        return 0;   // Skip / Unknown 不参与总判定
     }
 }
 
@@ -103,6 +103,11 @@ void PushExpectation(Diagnosis& d, const ProbeInput& in)
 
     const bool countryOk = wantCountry.empty() || SameText(wantCountry, in.v4.country);
     const bool asnOk = wantAsn.empty() || SameText(wantAsn, in.v4.asn);
+    // 期望填的是两位国家码、数据源却只给了国家全名：没法核对，
+    // 不能因此报黄（自定义源经常这样，填了 JP 就永远「不符」）。
+    const bool countryUnverifiable = !wantCountry.empty() && !countryOk &&
+                                     wantCountry.size() == 2 &&
+                                     in.v4.country.size() > 2;
     std::wstring want = wantCountry;
     if (!wantAsn.empty()) want += (want.empty() ? L"" : L" / ") + wantAsn;
     std::wstring got = in.v4.country;
@@ -111,6 +116,10 @@ void PushExpectation(Diagnosis& d, const ProbeInput& in)
 
     if (countryOk && asnOk) {
         Push(d, LineId::Expect, L"期望", L"符合", Sev::Ok, L"配置 " + want);
+    } else if (countryUnverifiable && asnOk) {
+        Push(d, LineId::Expect, L"期望", L"无法核对", Sev::Skip,
+             L"数据源只给了国家全名「" + in.v4.country +
+             L"」，期望填的是国家码；请改成全名或换数据源");
     } else {
         Push(d, LineId::Expect, L"期望", L"不符", Sev::Warn,
              L"期望 " + want + L"，实际 " + got);
@@ -137,7 +146,7 @@ Diagnosis Diagnose(const ProbeInput& in)
 
     // ── 本机网络信息 ────────────────────────────────────────────────
     if (!factsOk) {
-        Push(d, LineId::Facts, L"本机网络", L"采集失败", Sev::Bad, factsNote);
+        Push(d, LineId::Facts, L"本机网络", L"采集失败", Sev::Unknown, factsNote);
     }
 
     // ── 隧道 ──────────────────────────────────────────────────────────
@@ -210,13 +219,33 @@ Diagnosis Diagnose(const ProbeInput& in)
 
     // ── IPv4 出口 ────────────────────────────────────────────────────
     if (!v4.ok) {
-        Push(d, LineId::ExitV4, L"IPv4 出口", L"探测失败", Sev::Bad, v4.err);
+        // 探测失败不是「发现问题」，也不能算通过：标 Unknown，结论走「无法判断」
+        Push(d, LineId::ExitV4, L"IPv4 出口", L"探测失败", Sev::Unknown, v4.err);
     } else {
         std::wstring note = v4.country;
         if (!v4.region.empty()) note += (note.empty() ? L"" : L" ") + v4.region;
         if (!v4.city.empty())   note += (note.empty() ? L"" : L" ") + v4.city;
         note += TlsNote(v4);
         Push(d, LineId::ExitV4, L"IPv4 出口", v4.ip, Sev::Ok, note);
+    }
+
+    // ── v4 直连（只有系统代理 / PAC 在用时才探）────────────────────────
+    // 主数据源是走代理拿的；不走代理的 v4 程序会从另一条路出去，
+    // 两者不同就是一类泄漏。这一行把两条路摊开。
+    if (in.v4DirectChecked) {
+        const ExitProbe& dd = in.v4Direct;
+        const std::wstring tls = TlsNote(dd);
+        if (!dd.ok) {
+            Push(d, LineId::ExitV4Direct, L"v4 直连", L"探测失败", Sev::Skip, dd.err);
+        } else if (!v4.ok) {
+            Push(d, LineId::ExitV4Direct, L"v4 直连", dd.ip, Sev::Skip,
+                 L"主数据源不可用，只探到直连出口" + tls);
+        } else if (dd.ip == v4.ip) {
+            Push(d, LineId::ExitV4Direct, L"v4 直连", L"与出口一致", Sev::Ok, dd.ip + tls);
+        } else {
+            Push(d, LineId::ExitV4Direct, L"v4 直连", L"与代理出口不同", Sev::Warn,
+                 L"不走代理的 v4 程序会直接暴露 " + dd.ip + tls);
+        }
     }
 
     // ── IPv6 出口 ────────────────────────────────────────────────────
@@ -252,9 +281,15 @@ Diagnosis Diagnose(const ProbeInput& in)
             Push(d, LineId::ExitV6, L"IPv6 出口", L"与 IPv4 同源", Sev::Ok,
                  v6.ip + L"（同为 " + v6.asn + L"）" + TlsNote(v6));
         } else {
+            // 两条探测走的路不一样时要说清楚，否则「不同源」会被误读成隧道有问题
+            std::wstring path;
+            if (v4.viaProxy != v6.viaProxy) {
+                path = v4.viaProxy ? L"（v4 走系统代理，v6 直连）"
+                                   : L"（v4 直连，v6 走系统代理）";
+            }
             Push(d, LineId::ExitV6, L"IPv6 出口", L"与 IPv4 不同源", Sev::Warn,
                  L"v4 " + v4.asn + L" / v6 " + v6.asn + L"（" + v6.ip + L"）" +
-                 TlsNote(v6));
+                 path + TlsNote(v6));
         }
     } else if (v4.ok) {
         // 拿不到 v6 出口的归属：只报地址，不判同源，也不报警
@@ -268,7 +303,9 @@ Diagnosis Diagnose(const ProbeInput& in)
     if (v4.ok) {
         std::wstring v = v4.asn;
         if (!v4.org.empty()) v += (v.empty() ? L"" : L" ") + v4.org;
-        const wchar_t* kind = v4.isHosting ? L"机房 IP"
+        // isHosting 由 diag.cpp 按运营商名猜（免费数据源都不给机房/代理标记），
+        // 所以措辞要说清是「疑似」，别让人当成数据源给的权威结论。
+        const wchar_t* kind = v4.isHosting ? L"疑似机房（按运营商名判断）"
                             : (v4.isProxy || v4.isVpn) ? L"代理 / VPN"
                             : L"类型未知（数据源未提供）";
         Push(d, LineId::Asn, L"归属", v.empty() ? L"未知" : v, Sev::Ok, kind);
@@ -322,16 +359,19 @@ Diagnosis Diagnose(const ProbeInput& in)
     // ── 总判定 ───────────────────────────────────────────────────────
     for (const auto& l : d.lines) d.verdict = Worst(d.verdict, l.sev);
 
-    if (!v4.ok) {
-        // 探测失败不等于有泄漏：卡片会报红，但结论不能冒充「发现问题」
-        d.summary = L"出口探测失败，无法判断";
-    } else if (!factsOk) {
-        // 事实都没读到，「未发现泄漏」这句话没有任何依据
-        d.summary = L"本机网络信息采集失败，无法判断";
-    } else if (d.verdict == Sev::Bad) {
+    // 关键探测失败 → 结论只能是「无法判断」：既不能冒充「发现问题」，
+    // 也不能冒充「未发现泄漏」。真有问题（Bad / Warn）时优先报问题。
+    d.inconclusive = !v4.ok || !factsOk;
+    if (d.verdict == Sev::Bad) {
         d.summary = L"发现泄漏或出口不一致";
     } else if (d.verdict == Sev::Warn) {
         d.summary = L"存在可疑项";
+    } else if (!v4.ok && !factsOk) {
+        d.summary = L"出口探测与本机网络信息采集均失败，无法判断";
+    } else if (!v4.ok) {
+        d.summary = L"出口探测失败，无法判断";
+    } else if (!factsOk) {
+        d.summary = L"本机网络信息采集失败，无法判断";
     } else {
         d.summary = L"未发现泄漏";
     }
@@ -378,9 +418,10 @@ std::vector<Badge> BuildBadges(const Diagnosis& d)
 const char* SevTag(Sev s)
 {
     switch (s) {
-        case Sev::Ok:   return "OK";
-        case Sev::Warn: return "WARN";
-        case Sev::Bad:  return "BAD";
-        default:        return "--";
+        case Sev::Ok:      return "OK";
+        case Sev::Warn:    return "WARN";
+        case Sev::Bad:     return "BAD";
+        case Sev::Unknown: return "UNK";
+        default:           return "--";
     }
 }

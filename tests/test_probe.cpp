@@ -253,7 +253,7 @@ void TestExpectation()
     Check(Diagnose(none).Find(LineId::Expect) == nullptr, "expect: no line when unset");
 }
 
-// 坑 3：探测失败不能冒充「未发现泄漏」
+// 坑 3：探测失败不能冒充「未发现泄漏」，也不能冒充「发现问题」
 void TestProbeFailed()
 {
     printf("\n-- probe failed --\n");
@@ -263,8 +263,98 @@ void TestProbeFailed()
     in.v4.err = L"WinHttpSendRequest 失败（12002）";
     in.v6.ok = false;
     Diagnosis d = Diagnose(in);
-    CheckSev(d.Find(LineId::ExitV4)->sev, Sev::Bad, "failed: exit v4 bad");
+    CheckSev(d.Find(LineId::ExitV4)->sev, Sev::Unknown, "failed: exit v4 is unknown, not bad");
+    Check(d.inconclusive, "failed: inconclusive");
+    CheckSev(d.verdict, Sev::Ok, "failed: 探测失败不算发现问题");
     CheckW(d.summary, L"出口探测失败，无法判断", "failed: summary does not claim clean");
+}
+
+// B-5：系统代理在用时 v4 要单独探一次直连；两条路不同就是一类泄漏
+void TestV4Direct()
+{
+    printf("\n-- v4 direct --\n");
+    // 只开系统代理、没隧道、没有公网 v6：这样总判定只由「v4 直连」这一行决定
+    ProbeInput base = Base();
+    base.facts.tunDefaultV4 = false;
+    base.facts.tunDefaultV6 = false;
+    base.facts.hasPublicV6 = false;
+    base.facts.publicV6.clear();
+    base.facts.proxyEnabled = true;
+    base.facts.proxyConfigured = true;
+    base.facts.proxyServer = L"127.0.0.1:10808";
+    base.v6.ok = false;
+
+    Check(Diagnose(base).Find(LineId::ExitV4Direct) == nullptr,
+          "v4direct: 没探就不出这一行");
+    CheckSev(Diagnose(base).verdict, Sev::Ok, "v4direct: 基线是 OK");
+
+    ProbeInput same = base;
+    same.v4DirectChecked = true;
+    same.v4Direct.ok = true;
+    same.v4Direct.ip = same.v4.ip;
+    Diagnosis ds = Diagnose(same);
+    CheckSev(ds.Find(LineId::ExitV4Direct)->sev, Sev::Ok, "v4direct: 一致是 OK");
+    CheckW(ds.Find(LineId::ExitV4Direct)->value, L"与出口一致", "v4direct: 一致的值");
+    CheckSev(ds.verdict, Sev::Ok, "v4direct: 一致时总判定仍 OK");
+
+    ProbeInput diff = same;
+    diff.v4Direct.ip = L"198.51.100.9";
+    Diagnosis dd = Diagnose(diff);
+    CheckSev(dd.Find(LineId::ExitV4Direct)->sev, Sev::Warn, "v4direct: 不同是 WARN");
+    Check(dd.Find(LineId::ExitV4Direct)->note.find(L"198.51.100.9") != std::wstring::npos,
+          "v4direct: note 点明会暴露的地址");
+    CheckSev(dd.verdict, Sev::Warn, "v4direct: 不同让总判定变 WARN");
+
+    ProbeInput fail = same;
+    fail.v4Direct.ok = false;
+    fail.v4Direct.err = L"12029：无法连接";
+    Diagnosis df = Diagnose(fail);
+    CheckSev(df.Find(LineId::ExitV4Direct)->sev, Sev::Skip, "v4direct: 探测失败是 Skip");
+    CheckSev(df.verdict, Sev::Ok, "v4direct: 探测失败不连累别的判定");
+}
+
+// B-5：两条探测走的路不同时，「不同源」要写清楚
+void TestExitV6PathNote()
+{
+    printf("\n-- v6 path note --\n");
+    ProbeInput in = Base();
+    in.v6.asn = L"AS4134";
+    in.v4.viaProxy = true;      // v4 走系统代理，v6 直连
+    const ProbeLine* l = Diagnose(in).Find(LineId::ExitV6);
+    Check(l != nullptr && l->note.find(L"v4 走系统代理") != std::wstring::npos,
+          "v6path: note 说明两条路不同");
+
+    ProbeInput same = in;
+    same.v4.viaProxy = false;
+    const ProbeLine* l2 = Diagnose(same).Find(LineId::ExitV6);
+    Check(l2 != nullptr && l2->note.find(L"走系统代理") == std::wstring::npos,
+          "v6path: 同路时不多嘴");
+}
+
+// B-9：期望填国家码、数据源只给全名时不能报黄
+void TestExpectCountryName()
+{
+    printf("\n-- expected country full name --\n");
+    ProbeInput in = Base();
+    in.v4.country = L"Japan";        // 自定义源只给全名
+    in.expectedCountry = L"JP";
+    Diagnosis d = Diagnose(in);
+    const ProbeLine* l = d.Find(LineId::Expect);
+    Check(l != nullptr, "expectname: 出行");
+    if (l) {
+        CheckSev(l->sev, Sev::Skip, "expectname: 无法核对是 Skip，不是 WARN");
+        CheckW(l->value, L"无法核对", "expectname: 值写明无法核对");
+    }
+    CheckSev(d.verdict, Sev::Ok, "expectname: 不影响总判定");
+
+    ProbeInput full = in;
+    full.expectedCountry = L"Japan";
+    CheckSev(Diagnose(full).Find(LineId::Expect)->sev, Sev::Ok, "expectname: 填全名能核对上");
+
+    ProbeInput real = Base();
+    real.v4.country = L"US";
+    real.expectedCountry = L"JP";
+    CheckSev(Diagnose(real).Find(LineId::Expect)->sev, Sev::Warn, "expectname: 真不符仍然 WARN");
 }
 
 // 没开隧道/代理时，v6 直连是正常上网，不该报黄
@@ -302,7 +392,7 @@ void TestFactsFailed()
     const ProbeLine* facts = d.Find(LineId::Facts);
     Check(facts != nullptr, "facts: 多一行「本机网络」");
     if (facts) {
-        CheckSev(facts->sev, Sev::Bad, "facts: 采集失败是 BAD");
+        CheckSev(facts->sev, Sev::Unknown, "facts: 采集失败是 Unknown，不是 BAD");
         CheckW(facts->value, L"采集失败", "facts: 值写明采集失败");
         Check(facts->note.find(L"111") != std::wstring::npos, "facts: note 带出错误码");
     }
@@ -318,7 +408,8 @@ void TestFactsFailed()
         }
     }
 
-    CheckSev(d.verdict, Sev::Bad, "facts: 总判定不是 OK");
+    Check(d.inconclusive, "facts: inconclusive");
+    CheckSev(d.verdict, Sev::Ok, "facts: 采集失败不算发现问题");
     CheckW(d.summary, L"本机网络信息采集失败，无法判断", "facts: 结论不冒充未发现泄漏");
     Check(d.evidence.find(L"采集失败") != std::wstring::npos, "facts: 依据里带上采集失败");
 
@@ -389,6 +480,9 @@ int main()
     TestProbeFailed();
     TestFactsFailed();
     TestV6OnlyTunnel();
+    TestV4Direct();
+    TestExitV6PathNote();
+    TestExpectCountryName();
     TestBadges();
 
     if (g_failures == 0) {

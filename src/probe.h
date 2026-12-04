@@ -6,10 +6,16 @@
 #include "ipinfo.h"
 #include "netinfo.h"
 
-// 严重度。Skip 表示「没测/读不到」，它**不是**通过。
-enum class Sev { Ok, Warn, Bad, Skip };
+// 严重度。Skip 表示「没测/读不到」，它**不是**通过；
+// Unknown 表示「测了但失败 / 读不到，结论无从判断」—— 同样不参与总判定，
+// 但会让 Diagnosis::inconclusive 置位，卡片圆点、托盘 tooltip 与 --fail-on
+// 都据此把它和「真发现问题」区分开。
+enum class Sev { Ok, Warn, Bad, Skip, Unknown };
 
-enum class LineId { Facts, Tunnel, V6Route, Proxy, ExitV4, ExitV6, V6Local, Asn, Expect, Tz, Dns };
+enum class LineId {
+    Facts, Tunnel, V6Route, Proxy,
+    ExitV4, ExitV4Direct, ExitV6, V6Local, Asn, Expect, Tz, Dns
+};
 
 struct ProbeLine {
     LineId       id    = LineId::Tunnel;
@@ -33,6 +39,7 @@ struct ExitProbe {
     bool         isVpn     = false;
     int          utcOffsetMinutes = kUnknownOffset;
     bool         tlsLenient = false;   // 严格校验失败后降级才拿到结果
+    bool         viaProxy   = false;   // 这次探测走的是系统代理 / TUN（false = 直连）
     std::wstring err;
 };
 
@@ -44,6 +51,12 @@ struct ProbeInput {
     bool         factsOk = true;
     ExitProbe    v4;
     ExitProbe    v6;
+
+    // 直连（绕过系统代理）探到的 v4 出口。只有配置了系统代理 / PAC 时才探：
+    // 主数据源是走代理拿的，不走代理的程序会从这里漏出去，而这一类泄漏
+    // 以前完全检测不到。v4DirectChecked = false 时诊断不出这一行。
+    bool         v4DirectChecked = false;
+    ExitProbe    v4Direct;
     bool         dnsChecked = false;
     std::wstring dnsResolverIp;
     std::wstring dnsResolverCountry;   // 解析器出口 IP 的归属国（可能为空）
@@ -61,6 +74,9 @@ struct ProbeInput {
 
 struct Diagnosis {
     Sev                    verdict = Sev::Skip;
+    // 关键探测失败（v4 出口探不到 / 本机网络事实读不到）时置位：
+    // 结论是「无法判断」，既不是「发现问题」也不是「未发现泄漏」。
+    bool                   inconclusive = false;
     std::wstring           summary;
     std::wstring           evidence;
     std::vector<ProbeLine> lines;
