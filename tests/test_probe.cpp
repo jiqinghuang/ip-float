@@ -441,6 +441,46 @@ void TestV6OnlyTunnel()
     CheckSev(d.verdict, Sev::Ok, "v6only: 总判定 OK（不是泄漏）");
 }
 
+// C-4：只配了 PAC 也算走代理 —— 以前 v6 路由会被标成「直连 · 不适用」
+void TestPacOnly()
+{
+    printf("\n-- pac only --\n");
+    ProbeInput in = Base();
+    in.facts.tunDefaultV4 = false;
+    in.facts.tunDefaultV6 = false;
+    in.facts.proxyEnabled = false;
+    in.facts.pacConfigured = true;
+    in.v6.ok = false;
+    Diagnosis d = Diagnose(in);
+    CheckSev(d.Find(LineId::V6Route)->sev, Sev::Warn, "pac: 只配 PAC 时 v6 直连是存疑");
+    CheckSev(d.Find(LineId::Proxy)->sev, Sev::Ok, "pac: 出口路径是系统代理");
+    CheckSev(d.verdict, Sev::Warn, "pac: 总判定 WARN");
+}
+
+// C-4：开了 WPAD（自动检测）不能断言「直连」，但也不因此报黄
+void TestWpad()
+{
+    printf("\n-- wpad --\n");
+    ProbeInput in = Base();
+    in.facts.tunDefaultV4 = false;
+    in.facts.tunDefaultV6 = false;
+    in.facts.proxyEnabled = false;
+    in.facts.proxyConfigured = false;
+    in.facts.proxyServer.clear();
+    in.facts.wpadEnabled = true;
+    in.facts.hasPublicV6 = false;
+    in.facts.publicV6.clear();
+    in.v6.ok = false;
+    Diagnosis d = Diagnose(in);
+
+    const ProbeLine* p = d.Find(LineId::Proxy);
+    Check(p != nullptr && p->value == L"直连？", "wpad: 路径行写明不确定");
+    Check(p != nullptr && !p->na, "wpad: 画实心灰（没测到）而不是空心");
+    CheckSev(d.verdict, Sev::Ok, "wpad: 不因为 WPAD 就报黄");
+    std::vector<Badge> b = BuildBadges(d);
+    Check(b.size() == 5 && !b[2].na, "wpad: 路径徽章是实心灰");
+}
+
 void TestBadges()
 {
     printf("\n-- badges --\n");
@@ -483,6 +523,8 @@ int main()
     TestV4Direct();
     TestExitV6PathNote();
     TestExpectCountryName();
+    TestPacOnly();
+    TestWpad();
     TestBadges();
 
     if (g_failures == 0) {

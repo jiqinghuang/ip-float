@@ -136,7 +136,10 @@ Diagnosis Diagnose(const ProbeInput& in)
     const ExitProbe& v6 = in.v6;
 
     const bool tunnelInUse = f.tunDefaultV4;
-    const bool proxyInUse  = f.proxyEnabled;
+    // PAC 配了就算走代理（AutoConfigURL 优先级高于 ProxyEnable）。
+    // 以前这里只看 proxyEnabled，于是「只配了 PAC」时 v6 路由会被标成
+    // 「直连 · 不适用」，和下面「出口路径」那一行自相矛盾。
+    const bool proxyInUse  = f.proxyEnabled || f.pacConfigured;
     // 事实采集失败时，隧道 / 路由 / 路径三项都无从判断：
     // 说「不适用」会被画成空心点（等于冒充“不用查”），说「通过」更糟。
     const bool factsOk = in.factsOk;
@@ -210,6 +213,12 @@ Diagnosis Diagnose(const ProbeInput& in)
         } else if (proxyOn) {
             Push(d, LineId::Proxy, L"出口路径", L"系统代理", Sev::Ok,
                  proxyDesc + L"：当前唯一出口（TUN 未接管）");
+        } else if (f.wpadEnabled) {
+            // 开了自动检测：可能走代理，但我们不解析 WPAD 脚本，不能断言「直连」。
+            // 画实心灰（没测到）而不是空心（不适用）。
+            Push(d, LineId::Proxy, L"出口路径", L"直连？", Sev::Skip,
+                 L"系统开启了「自动检测设置」(WPAD)，实际可能走代理；本工具不解析 WPAD 脚本",
+                 /*na=*/false);
         } else {
             // 没有任何代理路径 —— 「会不会漏」这个问题不成立，不是「通过」
             Push(d, LineId::Proxy, L"出口路径", L"直连", Sev::Skip,

@@ -27,6 +27,48 @@ const unsigned long kPropVirt = 53;    // IF_TYPE_PROP_VIRTUAL
 const unsigned long kTunnel   = 131;   // IF_TYPE_TUNNEL
 const unsigned long kWwan     = 243;   // IF_TYPE_WWANPP
 
+// 32 个十六进制字符 → 16 字节
+struct V6 { unsigned char b[16]; };
+
+V6 MakeV6(const char* hex)
+{
+    V6 v = {};
+    for (int i = 0; i < 16; ++i) {
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return 0;
+        };
+        v.b[i] = (unsigned char)(nib(hex[i * 2]) * 16 + nib(hex[i * 2 + 1]));
+    }
+    return v;
+}
+
+void TestPublicV6()
+{
+    printf("\n-- public v6 --\n");
+    auto pub = [](const char* hex) {
+        const V6 v = MakeV6(hex);
+        return IsPublicV6Bytes(v.b);
+    };
+
+    Check(pub("20014860486000000000000000008888"), "v6: 全球单播算公网");
+    Check(pub("240884e2048077c90000000000000001"), "v6: 2408:: 算公网");
+
+    Check(!pub("00000000000000000000000000000000"), "v6: :: 不算");
+    Check(!pub("00000000000000000000000000000001"), "v6: ::1 不算");
+    Check(!pub("fe800000000000000000000000000001"), "v6: fe80::/10 不算");
+    Check(!pub("fd000000000000000000000000000001"), "v6: fc00::/7 不算");
+    Check(!pub("ff020000000000000000000000000001"), "v6: ff00::/8 组播不算");
+    // C-3 的回归点：以前这些都会被当成公网 v6，开着隧道时误报泄漏
+    Check(!pub("20020a00000100000000000000000001"), "v6: 2002::/16 6to4 不算");
+    Check(!pub("200100004136e378800063bf3ffffdd2"), "v6: 2001::/32 Teredo 不算");
+    Check(!pub("20010db800000000000000000000042"), "v6: 2001:db8::/32 文档前缀不算");
+    Check(!pub("00000000000000000000ffffcb007109"), "v6: ::ffff:a.b.c.d 不算");
+    Check(!IsPublicV6Bytes(nullptr), "v6: 空指针不算");
+}
+
 } // namespace
 
 int main()
@@ -66,6 +108,8 @@ int main()
     // ── 没 MAC 的未知虚拟网卡仍然算隧道 ─────────────────────────────
     Check(IsTunnelAdapter(kEthernet, false, L"", L"未知虚拟网卡"),
           "virtual: 没 MAC 的以太类型算隧道");
+
+    TestPublicV6();
 
     if (g_failures == 0) {
         printf("\nall tests passed\n");

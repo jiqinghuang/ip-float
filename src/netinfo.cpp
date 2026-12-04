@@ -23,6 +23,8 @@ namespace {
 #endif
 
 const wchar_t* kInetKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+const wchar_t* kInetPolicyKey =
+    L"Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 const wchar_t* kLocKey  =
     L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
 
@@ -70,18 +72,12 @@ std::wstring AddrToStr(const SOCKADDR_INET* a)
 }
 
 // 只看单播地址是不是「公网 IPv6」：排除 loopback / link-local / ULA(fc00::/7)
+// 以及 6to4 / Teredo / v4-mapped / 文档前缀 / 组播（见 IsPublicV6Bytes）。
 bool IsPublicV6(const SOCKADDR_INET* a, std::wstring& text)
 {
+    text.clear();
     if (!a || a->si_family != AF_INET6) return false;
-    const unsigned char* b = (const unsigned char*)&a->Ipv6.sin6_addr;
-    bool allZero = true;
-    for (int i = 0; i < 16; ++i) if (b[i]) { allZero = false; break; }
-    if (allZero) return false;                          // ::
-    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return false;   // fe80::/10 link-local
-    if ((b[0] & 0xFE) == 0xFC) return false;            // fc00::/7 unique-local
-    bool loopback = true;
-    for (int i = 0; i < 15; ++i) if (b[i]) { loopback = false; break; }
-    if (loopback && b[15] == 1) return false;           // ::1
+    if (!IsPublicV6Bytes((const unsigned char*)&a->Ipv6.sin6_addr)) return false;
     text = AddrToStr(a);
     return !text.empty();
 }
@@ -98,6 +94,7 @@ struct Adapter {
     ULONG        ifType = 0;
     std::wstring ipv4;
     std::wstring publicV6;
+    bool         publicV6Deprecated = false;   // 只有已弃用的地址时为 true
     std::vector<std::wstring> gateways;   // 网关地址（指纹用）
     std::vector<std::wstring> dns;        // DNS 服务器（指纹用）
 };
@@ -160,9 +157,18 @@ bool LoadAdapters(std::vector<Adapter>& out, std::wstring& err)
             if (sa->si_family == AF_INET && ad.ipv4.empty()) {
                 std::wstring s = AddrToStr(sa);
                 if (s != L"127.0.0.1") ad.ipv4 = s;
-            } else if (sa->si_family == AF_INET6 && ad.publicV6.empty()) {
+            } else if (sa->si_family == AF_INET6) {
+                // DAD 试探中 / 冲突的地址还没真正可用，不能算「本机有公网 v6」
+                if (ua->DadState == IpDadStateTentative ||
+                    ua->DadState == IpDadStateDuplicate) continue;
                 std::wstring s;
-                if (IsPublicV6(sa, s)) ad.publicV6 = s;
+                if (!IsPublicV6(sa, s)) continue;
+                const bool deprecated = (ua->DadState == IpDadStateDeprecated);
+                // 同一块网卡上优先留 Preferred 的；只有 Deprecated 时才用它
+                if (ad.publicV6.empty() || (ad.publicV6Deprecated && !deprecated)) {
+                    ad.publicV6 = s;
+                    ad.publicV6Deprecated = deprecated;
+                }
             }
         }
         out.push_back(std::move(ad));
@@ -192,6 +198,30 @@ bool BestRoute(const wchar_t* dest, WORD family, DWORD& ifIndex, std::wstring& n
     return true;
 }
 
+// 一处代理设置（策略或普通设置，用户或机器）
+struct ProxySetting {
+    bool         enabled = false;      // ProxyEnable == 1
+    bool         hasServer = false;
+    std::wstring server;
+    bool         pac = false;          // AutoConfigURL 非空
+    bool         autoDetect = false;   // 「自动检测设置」(WPAD)
+};
+
+ProxySetting ReadProxySetting(HKEY root, const wchar_t* sub)
+{
+    ProxySetting s;
+    DWORD v = 0;
+    if (ReadRegDword(root, sub, L"ProxyEnable", v)) s.enabled = (v != 0);
+    std::wstring str;
+    if (ReadRegStr(root, sub, L"ProxyServer", str) && !str.empty()) {
+        s.hasServer = true;
+        s.server = str;
+    }
+    if (ReadRegStr(root, sub, L"AutoConfigURL", str) && !str.empty()) s.pac = true;
+    if (ReadRegDword(root, sub, L"AutoDetect", v)) s.autoDetect = (v != 0);
+    return s;
+}
+
 int ReadLocationConsent()
 {
     for (HKEY root : { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER }) {
@@ -205,6 +235,33 @@ int ReadLocationConsent()
 }
 
 } // namespace
+
+bool IsPublicV6Bytes(const unsigned char* b)
+{
+    if (!b) return false;
+
+    bool allZero = true;
+    for (int i = 0; i < 16; ++i) if (b[i]) { allZero = false; break; }
+    if (allZero) return false;                                        // ::
+    if (b[0] == 0xFF) return false;                                   // ff00::/8 组播
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return false;          // fe80::/10 link-local
+    if ((b[0] & 0xFE) == 0xFC) return false;                          // fc00::/7 unique-local
+    if (b[0] == 0x20 && b[1] == 0x02) return false;                   // 2002::/16 6to4
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00)
+        return false;                                                 // 2001::/32 Teredo
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8)
+        return false;                                                 // 2001:db8::/32 文档前缀
+
+    bool v4mapped = true;
+    for (int i = 0; i < 10; ++i) if (b[i]) { v4mapped = false; break; }
+    if (v4mapped && b[10] == 0xFF && b[11] == 0xFF) return false;     // ::ffff:a.b.c.d
+
+    bool loopback = true;
+    for (int i = 0; i < 15; ++i) if (b[i]) { loopback = false; break; }
+    if (loopback && b[15] == 1) return false;                         // ::1
+
+    return true;
+}
 
 // ── 隧道网卡判定（纯函数，单测直接覆盖）──────────────────────────────
 // 判定对象是**默认路由落在的那块网卡**：它是不是隧道 / 虚拟网卡。
@@ -256,14 +313,38 @@ bool CollectNetFacts(NetFacts& out)
     out = NetFacts();
 
     // ── 系统代理 ──────────────────────────────────────────────────────
-    DWORD enable = 0;
-    if (ReadRegDword(HKEY_CURRENT_USER, kInetKey, L"ProxyEnable", enable))
-        out.proxyEnabled = (enable != 0);
-    ReadRegStr(HKEY_CURRENT_USER, kInetKey, L"ProxyServer", out.proxyServer);
-    std::wstring pac;
-    if (ReadRegStr(HKEY_CURRENT_USER, kInetKey, L"AutoConfigURL", pac) && !pac.empty())
-        out.pacConfigured = true;
-    out.proxyConfigured = !out.proxyServer.empty() || out.pacConfigured;
+    // 优先级：用户策略 > 机器策略 > 用户设置 > 机器设置（后者还要看
+    // ProxySettingsPerUser：== 0 时机器设置才生效）。
+    // 显式配置（静态代理或 PAC）取优先级最高的那一处；只留着地址但没启用的
+    // （关掉代理后值还在）仅用于展示。
+    {
+        struct Src { HKEY root; const wchar_t* key; const wchar_t* label; };
+        const Src userPolicy  = { HKEY_CURRENT_USER,  kInetPolicyKey, L"用户策略" };
+        const Src machPolicy  = { HKEY_LOCAL_MACHINE, kInetPolicyKey, L"机器策略" };
+        const Src userSetting = { HKEY_CURRENT_USER,  kInetKey,       L"用户设置" };
+        const Src machSetting = { HKEY_LOCAL_MACHINE, kInetKey,       L"机器设置" };
+
+        DWORD perUser = 1;
+        ReadRegDword(HKEY_LOCAL_MACHINE, kInetPolicyKey, L"ProxySettingsPerUser", perUser);
+
+        std::vector<const Src*> order = { &userPolicy, &machPolicy, &userSetting };
+        if (perUser == 0) order.push_back(&machSetting);
+
+        for (const Src* src : order) {
+            const ProxySetting s = ReadProxySetting(src->root, src->key);
+            if (s.autoDetect) out.wpadEnabled = true;
+
+            const bool explicitOn = (s.enabled && s.hasServer) || s.pac;
+            if (explicitOn && out.proxySource.empty()) {
+                out.proxySource = src->label;
+                out.proxyEnabled = s.enabled && s.hasServer;
+                if (out.proxyEnabled) out.proxyServer = s.server;
+                out.pacConfigured = s.pac;
+            }
+            if (out.proxyServer.empty() && s.hasServer) out.proxyServer = s.server;
+        }
+        out.proxyConfigured = !out.proxyServer.empty() || out.pacConfigured;
+    }
 
     // ── 网卡 ──────────────────────────────────────────────────────────
     std::vector<Adapter> ads;
@@ -291,7 +372,9 @@ bool CollectNetFacts(NetFacts& out)
         for (const auto& p : parts) { out.fingerprint += p; out.fingerprint += L'\n'; }
         out.fingerprint += L"proxy|" + std::wstring(out.proxyEnabled ? L"1" : L"0") +
                            L"|" + out.proxyServer + L"|" +
-                           (out.pacConfigured ? L"pac" : L"-") + L"\n";
+                           (out.pacConfigured ? L"pac" : L"-") + L"|" +
+                           (out.wpadEnabled ? L"wpad" : L"-") + L"|" +
+                           out.proxySource + L"\n";
     }
 
     // 主物理网卡（只用来展示 LAN IP / 网卡名，**不参与隧道判定**）：
