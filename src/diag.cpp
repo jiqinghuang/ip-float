@@ -664,6 +664,8 @@ bool RunDiag(const DiagRequest& req, std::wstring& err, int& exitCode)
     const bool redact = req.redact;
     Diagnosis reported = d;
     if (redact) RedactDiagnosis(reported, in, facts);
+    // 文本/JSON 使用对外判定：探测失败无法判断时是 UNK，不能写成 OK。
+    const Sev reportedVerdict = ReportedVerdict(reported);
 
     // ── 文本报告 ──────────────────────────────────────────────────────
     std::wstring t;
@@ -672,7 +674,7 @@ bool RunDiag(const DiagRequest& req, std::wstring& err, int& exitCode)
     if (redact) t += L"已脱敏：IP / 网卡名 / 代理地址已替换为占位符\n";
     t += L"\n";
     if (!factsOk) t += L"采集本机信息失败：" + facts.err + L"\n\n";
-    t += L"结论 [" + std::wstring(SevW(reported.verdict)) + L"] " + reported.summary + L"\n";
+    t += L"结论 [" + std::wstring(SevW(reportedVerdict)) + L"] " + reported.summary + L"\n";
     t += L"依据 " + reported.evidence + L"\n\n";
 
     for (const auto& l : reported.lines) {
@@ -717,7 +719,7 @@ bool RunDiag(const DiagRequest& req, std::wstring& err, int& exitCode)
     }
 
     std::wstring j = L"{\n";
-    j += L"  \"verdict\": \"" + std::wstring(SevW(reported.verdict)) + L"\",\n";
+    j += L"  \"verdict\": \"" + std::wstring(SevW(reportedVerdict)) + L"\",\n";
     j += L"  \"summary\": \"" + JsonEsc(reported.summary) + L"\",\n";
     j += L"  \"evidence\": \"" + JsonEsc(reported.evidence) + L"\",\n";
     j += L"  \"redacted\": " + std::wstring(redact ? L"true" : L"false") + L",\n";

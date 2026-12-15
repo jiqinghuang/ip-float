@@ -91,6 +91,10 @@ struct Diagnosis {
 // 纯函数：不联网、不读系统。全部输入来自 ProbeInput，方便单测。
 Diagnosis Diagnose(const ProbeInput& in);
 
+// 对外报告用的总判定：关键探测失败（inconclusive）且没有真正发现 Bad/Warn 时，
+// 必须报 Unknown，不能把「无法判断」写成 OK。GUI 判断逻辑不受影响。
+Sev ReportedVerdict(const Diagnosis& d);
+
 // 卡片第三行的 5 个徽章，顺序固定：TUN / V6 / 路径 / 时区 / DNS
 struct Badge {
     std::wstring label;

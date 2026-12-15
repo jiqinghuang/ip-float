@@ -266,7 +266,24 @@ void TestProbeFailed()
     CheckSev(d.Find(LineId::ExitV4)->sev, Sev::Unknown, "failed: exit v4 is unknown, not bad");
     Check(d.inconclusive, "failed: inconclusive");
     CheckSev(d.verdict, Sev::Ok, "failed: 探测失败不算发现问题");
+    CheckSev(ReportedVerdict(d), Sev::Unknown, "failed: reported verdict is UNK");
     CheckW(d.summary, L"出口探测失败，无法判断", "failed: summary does not claim clean");
+}
+
+void TestReportedVerdict()
+{
+    printf("\n-- reported verdict --\n");
+    Diagnosis d;
+    d.verdict = Sev::Ok;
+    d.inconclusive = true;
+    CheckSev(ReportedVerdict(d), Sev::Unknown, "reported: inconclusive ok -> unknown");
+    d.verdict = Sev::Warn;
+    CheckSev(ReportedVerdict(d), Sev::Warn, "reported: inconclusive warn stays warn");
+    d.verdict = Sev::Bad;
+    CheckSev(ReportedVerdict(d), Sev::Bad, "reported: inconclusive bad stays bad");
+    d.inconclusive = false;
+    d.verdict = Sev::Ok;
+    CheckSev(ReportedVerdict(d), Sev::Ok, "reported: conclusive ok stays ok");
 }
 
 // B-5：系统代理在用时 v4 要单独探一次直连；两条路不同就是一类泄漏
@@ -410,6 +427,7 @@ void TestFactsFailed()
 
     Check(d.inconclusive, "facts: inconclusive");
     CheckSev(d.verdict, Sev::Ok, "facts: 采集失败不算发现问题");
+    CheckSev(ReportedVerdict(d), Sev::Unknown, "facts: reported verdict is UNK");
     CheckW(d.summary, L"本机网络信息采集失败，无法判断", "facts: 结论不冒充未发现泄漏");
     Check(d.evidence.find(L"采集失败") != std::wstring::npos, "facts: 依据里带上采集失败");
 
@@ -518,6 +536,7 @@ int main()
     TestExpectation();
     TestNoProxyV6Direct();
     TestProbeFailed();
+    TestReportedVerdict();
     TestFactsFailed();
     TestV6OnlyTunnel();
     TestV4Direct();

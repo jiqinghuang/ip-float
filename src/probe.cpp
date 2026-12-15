@@ -404,6 +404,13 @@ Diagnosis Diagnose(const ProbeInput& in)
     return d;
 }
 
+Sev ReportedVerdict(const Diagnosis& d)
+{
+    if (d.inconclusive && d.verdict != Sev::Bad && d.verdict != Sev::Warn)
+        return Sev::Unknown;
+    return d.verdict;
+}
+
 std::vector<Badge> BuildBadges(const Diagnosis& d)
 {
     std::vector<Badge> out;
